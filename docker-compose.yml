@@ -1,0 +1,60 @@
+services:
+  # The gateway: REST API, WebSocket hub and (in self-hosted mode) the entry point.
+  server:
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      NEXT_ORIGIN: http://web:3000
+      DATABASE_URL: postgres://hub:hub@postgres:5432/hub
+      REDIS_URL: redis://redis:6379
+      # generate a long random secret: openssl rand -hex 32
+      APP_SECRET: ${APP_SECRET:-please-change-me-in-production}
+      HUB_TOKEN: ${HUB_TOKEN:-}
+      SEARCH_PROVIDER: ${SEARCH_PROVIDER:-duckduckgo}
+      TAVILY_API_KEY: ${TAVILY_API_KEY:-}
+      BRAVE_API_KEY: ${BRAVE_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      web:
+        condition: service_started
+
+  # The Next.js web console (internal; reached through the server gateway).
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: hub
+      POSTGRES_PASSWORD: hub
+      POSTGRES_DB: hub
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hub"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1"]
+
+volumes:
+  pgdata:

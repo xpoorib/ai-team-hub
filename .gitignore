@@ -1,0 +1,17 @@
+# Dependencies & build artifacts
+node_modules/
+.next/
+dist/
+*.tsbuildinfo
+
+# Local data (SQLite DB, uploaded files)
+data/
+
+# Env & secrets
+.env
+.env.local
+
+# Misc
+coverage/
+.DS_Store
+npm-debug.log*

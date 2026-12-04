@@ -1,0 +1,131 @@
+import type { ProviderKind } from './types';
+
+export interface ProviderPreset {
+  id: string;
+  label: string;
+  kind: ProviderKind;
+  baseUrl?: string;
+  local?: boolean;
+  needsKey: boolean;
+  models: string[];
+  defaultModel?: string;
+  description: string;
+  docsUrl?: string;
+}
+
+export const PRESETS: ProviderPreset[] = [
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    kind: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    needsKey: true,
+    models: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-mini', 'o3-mini'],
+    defaultModel: 'gpt-4o',
+    description: 'OpenAI API (also works for any OpenAI-compatible gateway).',
+    docsUrl: 'https://platform.openai.com/api-keys'
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    kind: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    needsKey: true,
+    models: ['claude-3-7-sonnet-latest', 'claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest', 'claude-3-opus-latest'],
+    defaultModel: 'claude-3-7-sonnet-latest',
+    description: 'Anthropic Messages API.',
+    docsUrl: 'https://console.anthropic.com/settings/keys'
+  },
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    kind: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    needsKey: true,
+    models: ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash'],
+    defaultModel: 'gemini-2.0-flash',
+    description: 'Google AI Studio API key or OAuth.',
+    docsUrl: 'https://aistudio.google.com/apikey'
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    kind: 'openai',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    needsKey: true,
+    models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768'],
+    defaultModel: 'llama-3.3-70b-versatile',
+    description: 'Ultra-fast inference on open models (OpenAI-compatible).',
+    docsUrl: 'https://console.groq.com/keys'
+  },
+  {
+    id: 'perplexity',
+    label: 'Perplexity',
+    kind: 'openai',
+    baseUrl: 'https://api.perplexity.ai',
+    needsKey: true,
+    models: ['sonar', 'sonar-pro', 'sonar-reasoning'],
+    defaultModel: 'sonar',
+    description: 'Perplexity online models with web citations (OpenAI-compatible).',
+    docsUrl: 'https://www.perplexity.ai/settings/api'
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    kind: 'openai',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    needsKey: true,
+    models: ['openai/gpt-4o', 'anthropic/claude-3.7-sonnet', 'meta-llama/llama-3.3-70b-instruct', 'google/gemini-2.0-flash-001'],
+    defaultModel: 'openai/gpt-4o',
+    description: 'One key, hundreds of models (OpenAI-compatible).',
+    docsUrl: 'https://openrouter.ai/keys'
+  },
+  {
+    id: 'ollama',
+    label: 'Ollama (local)',
+    kind: 'openai',
+    baseUrl: 'http://localhost:11434/v1',
+    local: true,
+    needsKey: false,
+    models: ['llama3.2', 'qwen2.5-coder', 'mistral'],
+    defaultModel: 'llama3.2',
+    description: 'Local models via Ollama. Data never leaves your machine.',
+    docsUrl: 'https://ollama.com'
+  },
+  {
+    id: 'lmstudio',
+    label: 'LM Studio (local)',
+    kind: 'openai',
+    baseUrl: 'http://localhost:1234/v1',
+    local: true,
+    needsKey: false,
+    models: ['local-model'],
+    description: 'Local models via LM Studio OpenAI-compatible server.'
+  },
+  {
+    id: 'custom',
+    label: 'Custom OpenAI-compatible',
+    kind: 'custom',
+    needsKey: true,
+    models: [],
+    description: 'Any OpenAI-compatible endpoint: vLLM, LiteLLM, Azure proxies, corporate gateways.'
+  },
+  {
+    id: 'web-session',
+    label: 'Web session connector (experimental)',
+    kind: 'web-session',
+    needsKey: false,
+    models: [],
+    description:
+      'Bring-your-own gateway for web-based AI services: point the hub at a user-hosted bridge and pass session headers (e.g. Cookie) it should forward.'
+  },
+  {
+    id: 'mock',
+    label: 'Mock AI (built-in demo)',
+    kind: 'mock',
+    needsKey: false,
+    models: ['mock-1'],
+    defaultModel: 'mock-1',
+    description: 'Deterministic simulated provider — demo the full team workflow without any API keys.'
+  }
+];
