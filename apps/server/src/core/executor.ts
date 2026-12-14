@@ -1,5 +1,5 @@
-import type { Store, Agent, Task, Run, Provider, FileRecord, Team, ToolTraceEntry } from '../db/store';
-import { ROLES } from './roles';
+import type { Store, Agent, Task, Run, Provider, FileRecord, Team, ToolTraceEntry, AgentRole } from '../db/store';
+import { ROLES, equivalentRoles } from './roles';
 import { createAdapter } from './adapters';
 import type { ToolRegistry } from './tools';
 import { filesContext } from './tools';
@@ -9,7 +9,9 @@ import type { HubEventEmitter } from '../ws';
 import { redactPii } from '../util/redact';
 import type { HubSettings } from '../services/settings';
 import { config } from '../config';
-import { computeCost } from './pricing';
+import { computeCost, lookupPrice } from './pricing';
+import { selectModel, taskTypeForRole, capabilitiesFor } from './router';
+import { unsealHeaders } from '../util/crypto';
 
 export interface EngineContext {
   store: Store;
@@ -39,7 +41,8 @@ export function adapterConfigFor(provider: Provider, apiKey: string | undefined)
     kind: provider.kind,
     baseUrl: provider.baseUrl,
     apiKey,
-    headers: provider.headers,
+    // Sealed session headers are decrypted here — server-side only.
+    headers: unsealHeaders(provider.headers, config.appSecret),
     oauth: provider.oauth
   };
 }
@@ -54,14 +57,38 @@ export function providerChain(agent: Agent | undefined, providers: Provider[], l
   return chain;
 }
 
+/**
+ * Pick the model for a task: an agent's explicit model wins, otherwise the
+ * selection engine ranks the provider's models for the task type.
+ */
+export function chooseModel(agent: Agent | undefined, provider: Provider, role: string): string {
+  if (agent?.model) return agent.model;
+  const taskType = taskTypeForRole(role);
+  const candidates = (provider.models.length ? provider.models : [provider.defaultModel].filter(Boolean) as string[]).map((m) => {
+    const price = provider.priceOverride?.[m] ?? lookupPrice(m) ?? { input: 0, output: 0 };
+    const caps = capabilitiesFor(m);
+    return {
+      model: m,
+      costIn: price.input,
+      costOut: price.output,
+      latencyClass: caps.capabilities.includes('fast') ? ('fast' as const) : ('normal' as const)
+    };
+  });
+  const best = selectModel(taskType, candidates, { preferLocal: provider.local });
+  return best?.model ?? provider.defaultModel ?? provider.models[0] ?? 'default';
+}
+
 export function resolveAgent(role: string, team: Team, agents: Agent[]): Agent | undefined {
-  return (
-    agents.find((a) => a.role === role && a.providerId) ??
-    agents.find((a) => a.role === role) ??
-    (role === 'writer' ? agents[0] : undefined) ??
-    agents.find((a) => a.role === 'writer') ??
-    agents[0]
-  );
+  const exact = agents.find((a) => a.role === role && a.providerId) ?? agents.find((a) => a.role === role);
+  if (exact) return exact;
+  // Role equivalence: e.g. code_reviewer ↔ reviewer, technical_writer ↔ writer.
+  for (const alt of equivalentRoles(role as AgentRole)) {
+    if (alt === role) continue;
+    const match = agents.find((a) => a.role === alt && a.providerId) ?? agents.find((a) => a.role === alt);
+    if (match) return match;
+  }
+  if (role === 'writer' || role === 'technical_writer') return agents[0];
+  return undefined;
 }
 
 function estimateInputTokens(messages: ChatMessage[]): number {
@@ -116,6 +143,8 @@ export interface RunTaskParams {
   /** When set, this task is the planner and must produce a plan JSON. */
   planner?: { team: Team };
   extraFeedback?: string;
+  /** When set, the prompt is replaced by this jury instruction (reviewers/judge). */
+  juryMode?: string;
 }
 
 const TOOL_CALL_RE = /^[\s\S]{0,2000}$/;
@@ -162,22 +191,30 @@ export async function runTask(params: RunTaskParams): Promise<{ output: string; 
   }
 
   const userParts: string[] = [];
-  userParts.push(`## Objective\n${objective}`);
-  if (memoryContext) userParts.push(`## Shared project memory (for context)\n${memoryContext}`);
-  userParts.push(`## Your role: ${role}\nAgent: ${agent?.name ?? task.agentName ?? role}`);
-  const filesCtx = filesContext(files);
-  if (filesCtx) userParts.push(filesCtx);
-  userParts.push(`## Task\nTitle: ${task.title}\n${task.description ?? ''}`);
-  if (params.extraFeedback) userParts.push(`## Reviewer feedback to address\n${params.extraFeedback}`);
-  for (const up of upstream) {
-    if (up.status === 'done' && up.output) {
-      userParts.push(`## Output from ${up.title} (${up.role})\n${up.output.slice(0, 6000)}`);
+  if (params.juryMode) {
+    // Jury members receive ONLY the prompt + solution context — never other
+    // reviewers' outputs (independence guarantee).
+    userParts.push(params.juryMode);
+  } else {
+    userParts.push(`## Objective\n${objective}`);
+    if (memoryContext) userParts.push(`## Shared project memory (for context)\n${memoryContext}`);
+    userParts.push(`## Your role: ${role}\nAgent: ${agent?.name ?? task.agentName ?? role}`);
+    const filesCtx = filesContext(files);
+    if (filesCtx) userParts.push(filesCtx);
+    const inboxCtx = await ctx.tools.inbox(run.id, role, agent?.name ?? task.agentName).catch(() => '');
+    if (inboxCtx) userParts.push(inboxCtx);
+    userParts.push(`## Task\nTitle: ${task.title}\n${task.description ?? ''}`);
+    if (params.extraFeedback) userParts.push(`## Reviewer feedback to address\n${params.extraFeedback}`);
+    for (const up of upstream) {
+      if (up.status === 'done' && up.output) {
+        userParts.push(`## Output from ${up.title} (${up.role})\n${up.output.slice(0, 6000)}`);
+      }
     }
+    if (enabledTools.length) {
+      userParts.push(ctx.tools.protocolPrompt(enabledTools));
+    }
+    userParts.push('Respond with your complete answer now.');
   }
-  if (enabledTools.length) {
-    userParts.push(ctx.tools.protocolPrompt(enabledTools));
-  }
-  userParts.push('Respond with your complete answer now.');
 
   let messages: ChatMessage[] = [{ role: 'system', content: systemParts.join('\n\n') }];
   const userContent = ctx.redactPiiEnabled ? redactPii(userParts.join('\n\n')).text : userParts.join('\n\n');
@@ -192,10 +229,11 @@ export async function runTask(params: RunTaskParams): Promise<{ output: string; 
     if (signal.aborted) throw new CancelledError();
     const provider = chain[Math.min(attempt - 1, chain.length - 1)];
     const adapter = createAdapter(adapterConfigFor(provider, undefined));
+    const chosenModel = chooseModel(agent, provider, role);
     await store.updateTask(task.id, {
       providerId: provider.id,
       providerName: provider.name,
-      model: agent?.model || provider.defaultModel || provider.models[0] || 'default',
+      model: chosenModel,
       status: 'running',
       attempts: attempt,
       startedAt: Date.now(),
@@ -204,7 +242,7 @@ export async function runTask(params: RunTaskParams): Promise<{ output: string; 
     ctx.events.emitTask(run.id, (await store.getTask(task.id))!);
 
     try {
-      const model = agent?.model || provider.defaultModel || provider.models[0] || 'default';
+      const model = chosenModel;
       let roundOutput = '';
       let round = 0;
       for (;;) {
@@ -225,7 +263,13 @@ export async function runTask(params: RunTaskParams): Promise<{ output: string; 
 
         const call = round <= 3 ? parseToolCall(roundOutput) : undefined;
         if (call) {
-          const result = await ctx.tools.execute(call, trace);
+          const result = await ctx.tools.execute(call, trace, {
+            runId: run.id,
+            projectId: run.projectId,
+            agentId: agent?.id,
+            agentName: agent?.name ?? task.agentName,
+            agentRole: role
+          });
           ctx.events.emitTool(run.id, task.id, trace[trace.length - 1]);
           await store.updateTask(task.id, { toolTrace: trace.slice() });
           messages = [
@@ -248,11 +292,11 @@ export async function runTask(params: RunTaskParams): Promise<{ output: string; 
         finishedAt: Date.now(),
         toolTrace: trace.slice(),
         attempts: attempt,
-        verdict: role === 'reviewer' ? parseVerdict(roundOutput) : undefined
+        verdict: isReviewRole(role) ? parseVerdict(roundOutput) : undefined
       });
       return {
         output: roundOutput,
-        verdict: role === 'reviewer' ? parseVerdict(roundOutput) : undefined,
+        verdict: isReviewRole(role) ? parseVerdict(roundOutput) : undefined,
         usage: usage2,
         cost,
         toolTrace: trace,
@@ -286,6 +330,11 @@ export async function runTask(params: RunTaskParams): Promise<{ output: string; 
   });
   ctx.events.emitTask(run.id, (await store.getTask(task.id))!);
   throw lastError instanceof Error ? lastError : new Error(message);
+}
+
+/** Roles whose output may carry a VERDICT line driving revision passes. */
+export function isReviewRole(role: string): boolean {
+  return ['reviewer', 'code_reviewer', 'security_auditor', 'qa_engineer', 'fact_checker'].includes(role);
 }
 
 export function parseVerdict(text: string): string | undefined {

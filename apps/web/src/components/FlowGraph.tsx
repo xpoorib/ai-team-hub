@@ -3,15 +3,34 @@
 import { useMemo } from 'react';
 import { ReactFlow, Background, Controls, Handle, Position, type Edge, type Node, type NodeProps } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { CheckCircle2, Code2, Compass, FileText, Palette, Search, ShieldCheck, CircleCheck, AlertTriangle } from 'lucide-react';
+import {
+  CheckCircle2, Code2, Compass, FileText, Palette, Search, ShieldCheck, CircleCheck, AlertTriangle,
+  Crown, ClipboardList, Layers, Monitor, Server, Smartphone, PenTool, Database, TestTube,
+  ShieldAlert, GitPullRequest, BookOpen, BarChart3, Sparkles, Rocket
+} from 'lucide-react';
 import type { Task } from '@/lib/types';
 import { Dot } from './ui';
 import { fmtCost } from '@/lib/client';
 
 const ROLE_ICONS: Record<string, typeof Compass> = {
+  chief_orchestrator: Crown,
+  project_manager: ClipboardList,
   planner: Compass,
   researcher: Search,
   fact_checker: ShieldCheck,
+  software_architect: Layers,
+  frontend_developer: Monitor,
+  backend_developer: Server,
+  android_developer: Smartphone,
+  uiux_designer: PenTool,
+  database_engineer: Database,
+  qa_engineer: TestTube,
+  security_auditor: ShieldAlert,
+  code_reviewer: GitPullRequest,
+  technical_writer: BookOpen,
+  data_analyst: BarChart3,
+  creative_agent: Sparkles,
+  deployment_engineer: Rocket,
   coder: Code2,
   reviewer: CheckCircle2,
   designer: Palette,

@@ -122,6 +122,8 @@ const STATUS_STYLES: Record<string, string> = {
   done: 'bg-emerald-950 text-emerald-300 border-emerald-800',
   completed: 'bg-emerald-950 text-emerald-300 border-emerald-800',
   failed: 'bg-rose-950 text-rose-300 border-rose-800',
+  paused: 'bg-orange-950 text-orange-300 border-orange-800',
+  blocked: 'bg-red-950 text-red-300 border-red-900',
   skipped: 'bg-zinc-900 text-zinc-500 border-zinc-700',
   cancelled: 'bg-zinc-900 text-zinc-400 border-zinc-700'
 };
@@ -135,6 +137,8 @@ const STATUS_DOTS: Record<string, string> = {
   done: 'bg-emerald-400',
   completed: 'bg-emerald-400',
   failed: 'bg-rose-400',
+  paused: 'bg-orange-400',
+  blocked: 'bg-red-500',
   skipped: 'bg-zinc-600',
   cancelled: 'bg-zinc-500'
 };
@@ -154,9 +158,24 @@ export function Dot({ status }: { status: string }) {
 }
 
 const ROLE_COLORS: Record<string, string> = {
+  chief_orchestrator: 'text-purple-300 bg-purple-950/60 border-purple-800/60',
+  project_manager: 'text-indigo-300 bg-indigo-950/60 border-indigo-800/60',
   planner: 'text-violet-300 bg-violet-950/60 border-violet-800/60',
   researcher: 'text-sky-300 bg-sky-950/60 border-sky-800/60',
   fact_checker: 'text-teal-300 bg-teal-950/60 border-teal-800/60',
+  software_architect: 'text-cyan-300 bg-cyan-950/60 border-cyan-800/60',
+  frontend_developer: 'text-sky-300 bg-sky-950/60 border-sky-800/60',
+  backend_developer: 'text-blue-300 bg-blue-950/60 border-blue-800/60',
+  android_developer: 'text-green-300 bg-green-950/60 border-green-800/60',
+  uiux_designer: 'text-pink-300 bg-pink-950/60 border-pink-800/60',
+  database_engineer: 'text-teal-300 bg-teal-950/60 border-teal-800/60',
+  qa_engineer: 'text-amber-300 bg-amber-950/60 border-amber-800/60',
+  security_auditor: 'text-red-300 bg-red-950/60 border-red-800/60',
+  code_reviewer: 'text-orange-300 bg-orange-950/60 border-orange-800/60',
+  technical_writer: 'text-emerald-300 bg-emerald-950/60 border-emerald-800/60',
+  data_analyst: 'text-fuchsia-300 bg-fuchsia-950/60 border-fuchsia-800/60',
+  creative_agent: 'text-rose-300 bg-rose-950/60 border-rose-800/60',
+  deployment_engineer: 'text-lime-300 bg-lime-950/60 border-lime-800/60',
   coder: 'text-amber-300 bg-amber-950/60 border-amber-800/60',
   reviewer: 'text-rose-300 bg-rose-950/60 border-rose-800/60',
   designer: 'text-pink-300 bg-pink-950/60 border-pink-800/60',
@@ -164,6 +183,6 @@ const ROLE_COLORS: Record<string, string> = {
 };
 
 export function RoleBadge({ role }: { role: string }) {
-  const label = role.replace('_', '-');
+  const label = role.replace(/_/g, ' ');
   return <span className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${ROLE_COLORS[role] ?? 'text-zinc-300 bg-zinc-800 border-zinc-700'}`}>{label}</span>;
 }

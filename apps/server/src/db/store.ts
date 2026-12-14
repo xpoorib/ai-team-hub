@@ -4,9 +4,26 @@ import type { SqlDb, Row } from './types';
 /* ---------------------------------- types --------------------------------- */
 
 export type AgentRole =
-  | 'planner'
+  /* workforce specialists */
+  | 'chief_orchestrator'
+  | 'project_manager'
   | 'researcher'
   | 'fact_checker'
+  | 'software_architect'
+  | 'frontend_developer'
+  | 'backend_developer'
+  | 'android_developer'
+  | 'uiux_designer'
+  | 'database_engineer'
+  | 'qa_engineer'
+  | 'security_auditor'
+  | 'code_reviewer'
+  | 'technical_writer'
+  | 'data_analyst'
+  | 'creative_agent'
+  | 'deployment_engineer'
+  /* legacy roles (kept for backward compatibility) */
+  | 'planner'
   | 'coder'
   | 'reviewer'
   | 'designer'
@@ -24,9 +41,12 @@ export type RunStatus =
   | 'queued'
   | 'planning'
   | 'running'
+  | 'paused'
   | 'completed'
   | 'failed'
-  | 'cancelled';
+  | 'cancelled'
+  /** Jury found unresolved critical issues — delivery is blocked until revised. */
+  | 'blocked';
 
 export type TaskStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped' | 'cancelled';
 
@@ -45,6 +65,10 @@ export interface Provider {
   local: boolean;
   priceOverride?: Record<string, { input: number; output: number }>;
   status?: { ok: boolean; message: string; latencyMs?: number; at?: number };
+  /** For web-session connectors: when the user session expires. */
+  expiresAt?: number;
+  /** Permission manifest / capability notes for browser-session connectors. */
+  meta?: Record<string, unknown>;
   createdAt: number;
   updatedAt: number;
 }
@@ -60,6 +84,8 @@ export interface Agent {
   temperature: number;
   tools: string[];
   position: number;
+  /** True when the orchestrator spawned this specialist dynamically. */
+  spawned?: boolean;
 }
 
 /** Input for creating/updating agents — position is assigned automatically. */
@@ -112,6 +138,15 @@ export interface MemoryEntry {
   createdAt: number;
 }
 
+/** Persisted wave-level execution state, used to resume after restarts. */
+export interface RunCheckpoint {
+  phase: 'plan' | 'waves' | 'review' | 'jury' | 'finalize';
+  completedKeys: string[];
+  failedKeys: string[];
+  spec?: unknown;
+  at: number;
+}
+
 export interface Run {
   id: string;
   projectId?: string;
@@ -126,6 +161,8 @@ export interface Run {
   error?: string;
   usage?: Usage;
   cost: number;
+  checkpoint?: RunCheckpoint;
+  pausedAt?: number;
   startedAt?: number;
   finishedAt?: number;
   createdAt: number;
@@ -137,6 +174,8 @@ export interface RunOptions {
   saveMemory?: boolean;
   maxParallel?: number;
   fileIds?: string[];
+  /** Run the independent multi-perspective AI Jury before delivery. */
+  jury?: boolean;
   /** for kind=compare */
   targets?: Array<{ providerId: string; model: string }>;
   mergeWith?: { providerId: string; model: string };
@@ -181,6 +220,77 @@ export interface ToolTraceEntry {
   at: number;
 }
 
+/** Structured agent-to-agent communication within a run/project. */
+export interface AgentMessage {
+  id: string;
+  runId?: string;
+  projectId?: string;
+  fromAgentId?: string;
+  fromName: string;
+  fromRole?: string;
+  toAgentId?: string;
+  toRole?: string;
+  content: string;
+  kind: string;
+  taskId?: string;
+  createdAt: number;
+}
+
+export interface ReviewIssue {
+  severity: 'critical' | 'major' | 'minor';
+  title: string;
+  detail?: string;
+}
+
+/** One independent reviewer's assessment from the AI Jury. */
+export interface Review {
+  id: string;
+  runId: string;
+  reviewerKey: string;
+  reviewerName: string;
+  perspective?: string;
+  score?: number;
+  verdict?: string;
+  issues: ReviewIssue[];
+  summary?: string;
+  taskId?: string;
+  createdAt: number;
+}
+
+/** User approval for a high-impact action (deploy, publish, destructive op). */
+export interface Approval {
+  id: string;
+  runId?: string;
+  taskId?: string;
+  projectId?: string;
+  kind: string;
+  title: string;
+  detail?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  decidedAt?: number;
+  createdAt: number;
+}
+
+export interface Notification {
+  id: string;
+  kind: string;
+  title: string;
+  body?: string;
+  runId?: string;
+  projectId?: string;
+  read: boolean;
+  createdAt: number;
+}
+
+export interface FileVersion {
+  id: string;
+  fileId: string;
+  version: number;
+  path: string;
+  size: number;
+  createdAt: number;
+}
+
 export interface FileRecord {
   id: string;
   projectId?: string;
@@ -216,6 +326,21 @@ const ts = (v: unknown): number | undefined => {
 export class Store {
   constructor(private db: SqlDb) {}
 
+  /** Generic single-row query (used by auth and other services). */
+  get<T = Row>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+    return this.db.get<T>(sql, params);
+  }
+
+  /** Generic multi-row query. */
+  all<T = Row>(sql: string, params: unknown[] = []): Promise<T[]> {
+    return this.db.all<T>(sql, params);
+  }
+
+  /** Generic statement execution. */
+  run(sql: string, params: unknown[] = []): Promise<void> {
+    return this.db.run(sql, params);
+  }
+
   /* ------------------------------ providers ------------------------------ */
 
   private mapProvider(r: Row): Provider {
@@ -234,6 +359,8 @@ export class Store {
       local: Number(r.local) === 1,
       priceOverride: jparse<Record<string, { input: number; output: number }>>(r.price_override, {}),
       status: jparse<Provider['status']>(r.status, undefined),
+      expiresAt: ts(r.expires_at),
+      meta: jparse<Record<string, unknown>>(r.meta, {}),
       createdAt: ts(r.created_at) ?? 0,
       updatedAt: ts(r.updated_at) ?? 0
     };
@@ -253,8 +380,8 @@ export class Store {
     const id = input.id ?? newId('prov');
     const t = now();
     await this.db.run(
-      `INSERT INTO providers (id, name, kind, base_url, api_key_enc, headers, oauth, models, default_model, priority, enabled, local, price_override, status, created_at, updated_at)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      `INSERT INTO providers (id, name, kind, base_url, api_key_enc, headers, oauth, models, default_model, priority, enabled, local, price_override, status, expires_at, meta, created_at, updated_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         id,
         input.name,
@@ -270,6 +397,8 @@ export class Store {
         input.local ? 1 : 0,
         jstr(input.priceOverride ?? {}),
         null,
+        input.expiresAt ?? null,
+        jstr(input.meta ?? {}),
         t,
         t
       ]
@@ -302,6 +431,8 @@ export class Store {
     if (patch.oauth !== undefined) { sets.push('oauth = ?'); params.push(jstr(patch.oauth)); }
     if (patch.models !== undefined) { sets.push('models = ?'); params.push(jstr(patch.models)); }
     if (patch.priceOverride !== undefined) { sets.push('price_override = ?'); params.push(jstr(patch.priceOverride)); }
+    if (patch.expiresAt !== undefined) { sets.push('expires_at = ?'); params.push(patch.expiresAt); }
+    if (patch.meta !== undefined) { sets.push('meta = ?'); params.push(jstr(patch.meta)); }
     sets.push('updated_at = ?');
     params.push(now(), id);
     await this.db.run(`UPDATE providers SET ${sets.join(', ')} WHERE id = ?`, params);
@@ -324,7 +455,8 @@ export class Store {
       systemPrompt: str(r.system_prompt),
       temperature: num(r.temperature) ?? 0.4,
       tools: jparse<string[]>(r.tools, []),
-      position: num(r.position) ?? 0
+      position: num(r.position) ?? 0,
+      spawned: r.spawned === undefined ? false : Number(r.spawned) === 1
     };
   }
 
@@ -376,6 +508,20 @@ export class Store {
         [newId('agent'), teamId, a.role, a.name, a.providerId ?? null, a.model ?? null, a.systemPrompt ?? null, a.temperature ?? 0.4, jstr(a.tools ?? []), pos++]
       );
     }
+  }
+
+  /** Append a single agent to a team (used for dynamic specialist spawning). */
+  async addAgent(teamId: string, input: AgentInput & { spawned?: boolean }): Promise<Agent> {
+    const posRow = await this.db.get<{ n: number | null }>(`SELECT MAX(position) AS n FROM agents WHERE team_id = ?`, [teamId]);
+    const pos = (num(posRow?.n) ?? -1) + 1;
+    const id = newId('agent');
+    await this.db.run(
+      `INSERT INTO agents (id, team_id, role, name, provider_id, model, system_prompt, temperature, tools, position, spawned)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      [id, teamId, input.role, input.name, input.providerId ?? null, input.model ?? null, input.systemPrompt ?? null, input.temperature ?? 0.4, jstr(input.tools ?? []), pos, input.spawned ? 1 : 0]
+    );
+    const r = await this.db.get(`SELECT * FROM agents WHERE id = ?`, [id]);
+    return this.mapAgent(r!);
   }
 
   async updateTeam(id: string, patch: { name?: string; description?: string; mode?: 'sequential' | 'parallel'; agents?: AgentInput[] }): Promise<void> {
@@ -544,6 +690,8 @@ export class Store {
       error: str(r.error),
       usage: jparse<Usage | undefined>(r.usage, undefined),
       cost: num(r.cost) ?? 0,
+      checkpoint: jparse<RunCheckpoint | undefined>(r.checkpoint, undefined),
+      pausedAt: ts(r.paused_at),
       startedAt: ts(r.started_at),
       finishedAt: ts(r.finished_at),
       createdAt: ts(r.created_at) ?? 0
@@ -569,7 +717,7 @@ export class Store {
     return (await this.getRun(id))!;
   }
 
-  async updateRun(id: string, patch: Partial<Pick<Run, 'status' | 'result' | 'error' | 'usage' | 'cost' | 'startedAt' | 'finishedAt' | 'title'>>): Promise<void> {
+  async updateRun(id: string, patch: Partial<Pick<Run, 'status' | 'result' | 'error' | 'usage' | 'cost' | 'startedAt' | 'finishedAt' | 'title' | 'checkpoint' | 'pausedAt'>>): Promise<void> {
     const sets: string[] = [];
     const params: unknown[] = [];
     const map: Partial<Record<string, string>> = {
@@ -583,6 +731,8 @@ export class Store {
     }
     if (patch.usage !== undefined) { sets.push('usage = ?'); params.push(jstr(patch.usage)); }
     if (patch.cost !== undefined) { sets.push('cost = ?'); params.push(patch.cost); }
+    if (patch.checkpoint !== undefined) { sets.push('checkpoint = ?'); params.push(jstr(patch.checkpoint)); }
+    if (patch.pausedAt !== undefined) { sets.push('paused_at = ?'); params.push(patch.pausedAt); }
     if (patch.startedAt !== undefined) { sets.push('started_at = ?'); params.push(patch.startedAt); }
     if (patch.finishedAt !== undefined) { sets.push('finished_at = ?'); params.push(patch.finishedAt); }
     if (!sets.length) return;
@@ -681,6 +831,16 @@ export class Store {
     await this.db.run(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`, params);
   }
 
+  async deleteTasks(runId: string, keys?: string[]): Promise<void> {
+    if (keys?.length) {
+      for (const k of keys) {
+        await this.db.run(`DELETE FROM tasks WHERE run_id = ? AND key = ?`, [runId, k]);
+      }
+      return;
+    }
+    await this.db.run(`DELETE FROM tasks WHERE run_id = ?`, [runId]);
+  }
+
   async getTask(id: string): Promise<Task | undefined> {
     const r = await this.db.get(`SELECT * FROM tasks WHERE id = ?`, [id]);
     return r ? this.mapTask(r) : undefined;
@@ -731,6 +891,251 @@ export class Store {
 
   async deleteFile(id: string): Promise<void> {
     await this.db.run(`DELETE FROM files WHERE id = ?`, [id]);
+  }
+
+  /* --------------------------- agent messages ---------------------------- */
+
+  private mapMessage(r: Row): AgentMessage {
+    return {
+      id: String(r.id),
+      runId: str(r.run_id),
+      projectId: str(r.project_id),
+      fromAgentId: str(r.from_agent_id),
+      fromName: String(r.from_name),
+      fromRole: str(r.from_role),
+      toAgentId: str(r.to_agent_id),
+      toRole: str(r.to_role),
+      content: String(r.content),
+      kind: str(r.kind) ?? 'message',
+      taskId: str(r.task_id),
+      createdAt: ts(r.created_at) ?? 0
+    };
+  }
+
+  async addMessage(input: {
+    runId?: string;
+    projectId?: string;
+    fromAgentId?: string;
+    fromName: string;
+    fromRole?: string;
+    toAgentId?: string;
+    toRole?: string;
+    content: string;
+    kind?: string;
+    taskId?: string;
+  }): Promise<AgentMessage> {
+    const id = newId('msg');
+    await this.db.run(
+      `INSERT INTO agent_messages (id, run_id, project_id, from_agent_id, from_name, from_role, to_agent_id, to_role, content, kind, task_id, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [id, input.runId ?? null, input.projectId ?? null, input.fromAgentId ?? null, input.fromName, input.fromRole ?? null, input.toAgentId ?? null, input.toRole ?? null, input.content, input.kind ?? 'message', input.taskId ?? null, now()]
+    );
+    const r = await this.db.get(`SELECT * FROM agent_messages WHERE id = ?`, [id]);
+    return this.mapMessage(r!);
+  }
+
+  async listMessages(filter: { runId?: string; projectId?: string; limit?: number } = {}): Promise<AgentMessage[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter.runId) { where.push('run_id = ?'); params.push(filter.runId); }
+    if (filter.projectId) { where.push('project_id = ?'); params.push(filter.projectId); }
+    const sql = `SELECT * FROM agent_messages ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at ASC LIMIT ?`;
+    params.push(filter.limit ?? 500);
+    const rows = await this.db.all(sql, params);
+    return rows.map((r) => this.mapMessage(r));
+  }
+
+  /* -------------------------------- reviews ------------------------------ */
+
+  private mapReview(r: Row): Review {
+    return {
+      id: String(r.id),
+      runId: String(r.run_id),
+      reviewerKey: String(r.reviewer_key),
+      reviewerName: String(r.reviewer_name),
+      perspective: str(r.perspective),
+      score: num(r.score),
+      verdict: str(r.verdict),
+      issues: jparse<ReviewIssue[]>(r.issues, []),
+      summary: str(r.summary),
+      taskId: str(r.task_id),
+      createdAt: ts(r.created_at) ?? 0
+    };
+  }
+
+  async addReview(input: {
+    runId: string;
+    reviewerKey: string;
+    reviewerName: string;
+    perspective?: string;
+    score?: number;
+    verdict?: string;
+    issues?: ReviewIssue[];
+    summary?: string;
+    taskId?: string;
+  }): Promise<Review> {
+    const id = newId('rev');
+    await this.db.run(
+      `INSERT INTO reviews (id, run_id, reviewer_key, reviewer_name, perspective, score, verdict, issues, summary, task_id, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      [id, input.runId, input.reviewerKey, input.reviewerName, input.perspective ?? null, input.score ?? null, input.verdict ?? null, jstr(input.issues ?? []), input.summary ?? null, input.taskId ?? null, now()]
+    );
+    const r = await this.db.get(`SELECT * FROM reviews WHERE id = ?`, [id]);
+    return this.mapReview(r!);
+  }
+
+  async listReviews(runId: string): Promise<Review[]> {
+    const rows = await this.db.all(`SELECT * FROM reviews WHERE run_id = ? ORDER BY created_at ASC`, [runId]);
+    return rows.map((r) => this.mapReview(r));
+  }
+
+  async deleteReviews(runId: string): Promise<void> {
+    await this.db.run(`DELETE FROM reviews WHERE run_id = ?`, [runId]);
+  }
+
+  /* ------------------------------- approvals ----------------------------- */
+
+  private mapApproval(r: Row): Approval {
+    return {
+      id: String(r.id),
+      runId: str(r.run_id),
+      taskId: str(r.task_id),
+      projectId: str(r.project_id),
+      kind: String(r.kind),
+      title: String(r.title),
+      detail: str(r.detail),
+      status: (r.status as Approval['status']) || 'pending',
+      decidedAt: ts(r.decided_at),
+      createdAt: ts(r.created_at) ?? 0
+    };
+  }
+
+  async createApproval(input: {
+    runId?: string;
+    taskId?: string;
+    projectId?: string;
+    kind: string;
+    title: string;
+    detail?: string;
+  }): Promise<Approval> {
+    const id = newId('appr');
+    await this.db.run(
+      `INSERT INTO approvals (id, run_id, task_id, project_id, kind, title, detail, status, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      [id, input.runId ?? null, input.taskId ?? null, input.projectId ?? null, input.kind, input.title, input.detail ?? null, 'pending', now()]
+    );
+    const r = await this.db.get(`SELECT * FROM approvals WHERE id = ?`, [id]);
+    return this.mapApproval(r!);
+  }
+
+  async getApproval(id: string): Promise<Approval | undefined> {
+    const r = await this.db.get(`SELECT * FROM approvals WHERE id = ?`, [id]);
+    return r ? this.mapApproval(r) : undefined;
+  }
+
+  async listApprovals(filter: { status?: Approval['status']; runId?: string } = {}): Promise<Approval[]> {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (filter.status) { where.push('status = ?'); params.push(filter.status); }
+    if (filter.runId) { where.push('run_id = ?'); params.push(filter.runId); }
+    const sql = `SELECT * FROM approvals ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT 200`;
+    const rows = await this.db.all(sql, params);
+    return rows.map((r) => this.mapApproval(r));
+  }
+
+  async decideApproval(id: string, status: 'approved' | 'rejected'): Promise<void> {
+    await this.db.run(`UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?`, [status, now(), id]);
+  }
+
+  /* ------------------------------ notifications -------------------------- */
+
+  private mapNotification(r: Row): Notification {
+    return {
+      id: String(r.id),
+      kind: String(r.kind),
+      title: String(r.title),
+      body: str(r.body),
+      runId: str(r.run_id),
+      projectId: str(r.project_id),
+      read: Number(r.read) === 1,
+      createdAt: ts(r.created_at) ?? 0
+    };
+  }
+
+  async notify(input: { kind: string; title: string; body?: string; runId?: string; projectId?: string }): Promise<Notification> {
+    const id = newId('notif');
+    await this.db.run(
+      `INSERT INTO notifications (id, kind, title, body, run_id, project_id, read, created_at) VALUES (?,?,?,?,?,?,0,?)`,
+      [id, input.kind, input.title, input.body ?? null, input.runId ?? null, input.projectId ?? null, now()]
+    );
+    const r = await this.db.get(`SELECT * FROM notifications WHERE id = ?`, [id]);
+    return this.mapNotification(r!);
+  }
+
+  async listNotifications(filter: { unreadOnly?: boolean; limit?: number } = {}): Promise<Notification[]> {
+    const sql = `SELECT * FROM notifications ${filter.unreadOnly ? 'WHERE read = 0 ' : ''}ORDER BY created_at DESC LIMIT ?`;
+    const rows = await this.db.all(sql, [filter.limit ?? 100]);
+    return rows.map((r) => this.mapNotification(r));
+  }
+
+  async markNotificationRead(id: string): Promise<void> {
+    await this.db.run(`UPDATE notifications SET read = 1 WHERE id = ?`, [id]);
+  }
+
+  async markAllNotificationsRead(): Promise<void> {
+    await this.db.run(`UPDATE notifications SET read = 1 WHERE read = 0`);
+  }
+
+  /* ---------------------------- file versions ---------------------------- */
+
+  private mapFileVersion(r: Row): FileVersion {
+    return {
+      id: String(r.id),
+      fileId: String(r.file_id),
+      version: Number(r.version),
+      path: String(r.path),
+      size: num(r.size) ?? 0,
+      createdAt: ts(r.created_at) ?? 0
+    };
+  }
+
+  async addFileVersion(input: { fileId: string; path: string; size: number }): Promise<FileVersion> {
+    const vRow = await this.db.get<{ v: number | null }>(`SELECT MAX(version) AS v FROM file_versions WHERE file_id = ?`, [input.fileId]);
+    const version = (num(vRow?.v) ?? 0) + 1;
+    const id = newId('fver');
+    await this.db.run(
+      `INSERT INTO file_versions (id, file_id, version, path, size, created_at) VALUES (?,?,?,?,?,?)`,
+      [id, input.fileId, version, input.path, input.size, now()]
+    );
+    const r = await this.db.get(`SELECT * FROM file_versions WHERE id = ?`, [id]);
+    return this.mapFileVersion(r!);
+  }
+
+  async listFileVersions(fileId: string): Promise<FileVersion[]> {
+    const rows = await this.db.all(`SELECT * FROM file_versions WHERE file_id = ? ORDER BY version DESC`, [fileId]);
+    return rows.map((r) => this.mapFileVersion(r));
+  }
+
+  /* ------------------------------ audit logs ----------------------------- */
+
+  async audit(entry: { actor?: string; action: string; target?: string; detail?: string; ip?: string }): Promise<void> {
+    await this.db.run(
+      `INSERT INTO audit_logs (id, actor, action, target, detail, ip, created_at) VALUES (?,?,?,?,?,?,?)`,
+      [newId('audit'), entry.actor ?? null, entry.action, entry.target ?? null, entry.detail ?? null, entry.ip ?? null, now()]
+    );
+  }
+
+  async listAudit(limit = 200): Promise<Array<{ id: string; actor?: string; action: string; target?: string; detail?: string; ip?: string; createdAt: number }>> {
+    const rows = await this.db.all(`SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?`, [limit]);
+    return rows.map((r) => ({
+      id: String(r.id),
+      actor: str(r.actor),
+      action: String(r.action),
+      target: str(r.target),
+      detail: str(r.detail),
+      ip: str(r.ip),
+      createdAt: ts(r.created_at) ?? 0
+    }));
   }
 
   /* ------------------------------- settings ------------------------------ */

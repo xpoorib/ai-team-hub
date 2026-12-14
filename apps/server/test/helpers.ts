@@ -7,9 +7,15 @@ import { UsageService } from '../src/services/usage';
 import { SettingsService } from '../src/services/settings';
 import { Orchestrator } from '../src/core/engine';
 import { ToolRegistry } from '../src/core/tools';
+import { WorkspaceService } from '../src/services/workspace';
+import { ApprovalService } from '../src/services/approvals';
+import { AuthService } from '../src/services/auth';
 import { buildApp } from '../src/app';
 import { WsHub } from '../src/ws';
 import { MemoryQueue } from '../src/queue';
+import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { EngineContext } from '../src/core/executor';
 
 export interface TestHub {
@@ -19,6 +25,8 @@ export interface TestHub {
   hub: WsHub;
   runService: RunService;
   orchestrator: Orchestrator;
+  workspace: WorkspaceService;
+  approvals: ApprovalService;
   close: () => Promise<void>;
 }
 
@@ -27,7 +35,6 @@ export async function createTestHub(): Promise<TestHub> {
   const store = new Store(db);
   const settingsService = new SettingsService(store);
   const settings = await settingsService.get();
-  const tools = new ToolRegistry({ store, searchProvider: 'none', searchKeys: {} });
 
   const mockProvider = await store.createProvider({
     id: 'prov_mock_builtin',
@@ -44,10 +51,21 @@ export async function createTestHub(): Promise<TestHub> {
     const expected = process.env.HUB_TOKEN;
     return expected ? t === expected : true;
   });
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-ws-'));
+  const workspace = new WorkspaceService(wsDir);
+  const approvals = new ApprovalService(store, (n) => hub.emitNotification(n));
+  const toolsWithWs = new ToolRegistry({
+    store,
+    searchProvider: 'none',
+    searchKeys: {},
+    workspace,
+    events: hub,
+    requestApproval: (req) => approvals.request(req)
+  });
   const ctx: EngineContext = {
     store,
     events: hub,
-    tools,
+    tools: toolsWithWs,
     settings,
     providers: [mockProvider],
     localOnly: false,
@@ -59,7 +77,18 @@ export async function createTestHub(): Promise<TestHub> {
   const queue = new MemoryQueue(2);
   const runService = new RunService(store, orchestrator, queue);
   runService.startWorkers();
-  const app = buildApp({ store, providers: new ProviderService(store), runs: runService, usage: new UsageService(store), settings: settingsService, tools });
+  const app = buildApp({
+    store,
+    providers: new ProviderService(store),
+    runs: runService,
+    usage: new UsageService(store),
+    settings: settingsService,
+    tools: toolsWithWs,
+    workspace,
+    approvals,
+    hub,
+    auth: new AuthService(store)
+  });
 
   return {
     app,
@@ -68,9 +97,12 @@ export async function createTestHub(): Promise<TestHub> {
     hub,
     runService,
     orchestrator,
+    workspace,
+    approvals,
     close: async () => {
       await queue.close();
       await db.close();
+      fs.rmSync(wsDir, { recursive: true, force: true });
     }
   };
 }
@@ -79,7 +111,7 @@ export async function waitForRunCompletion(store: Store, runId: string, timeoutM
   const started = Date.now();
   for (;;) {
     const run = await store.getRun(runId);
-    if (run && ['completed', 'failed', 'cancelled'].includes(run.status)) return;
+    if (run && ['completed', 'failed', 'cancelled', 'blocked'].includes(run.status)) return;
     if (Date.now() - started > timeoutMs) throw new Error(`run ${runId} did not complete in ${timeoutMs}ms (status: ${run?.status})`);
     await new Promise((r) => setTimeout(r, 100));
   }
