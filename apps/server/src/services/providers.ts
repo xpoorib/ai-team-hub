@@ -1,5 +1,5 @@
 import type { Store, Provider, ProviderKind } from '../db/store';
-import { encryptSecret, decryptSecret, maskSecret } from '../util/crypto';
+import { encryptSecret, decryptSecret, maskSecret, sealHeaders, unsealHeaders as unseal } from '../util/crypto';
 import { config } from '../config';
 import { createAdapter } from '../core/adapters';
 import { adapterConfigFor } from '../core/executor';
@@ -11,13 +11,20 @@ export class ProviderService {
 
   constructor(private store: Store) {}
 
-  async list(): Promise<Array<Omit<Provider, 'apiKeyEnc'> & { hasKey: boolean; keyPreview?: string }>> {
+  async list(): Promise<Array<Omit<Provider, 'apiKeyEnc' | 'headers' | 'oauth'> & { hasKey: boolean; keyPreview?: string; headerNames?: string[]; oauthConfigured?: boolean; expired?: boolean }>> {
     const providers = await this.store.listProviders();
+    const now = Date.now();
     return providers.map((p) => {
-      const { apiKeyEnc, ...rest } = p;
+      const { apiKeyEnc, headers, oauth, ...rest } = p;
       return {
         ...rest,
-        hasKey: Boolean(apiKeyEnc) || Boolean(p.oauth?.access_token) || p.kind === 'mock' || isKeylessUrl(p),
+        // Secrets never leave the server: only structural metadata is exposed.
+        // Sealed bundles are decrypted in-process solely to learn the header
+        // names (e.g. "X-Api-Key") — values and the envelope stay server-side.
+        headerNames: Object.keys(unseal(headers, config.appSecret)),
+        oauthConfigured: Boolean(oauth?.clientId),
+        expired: p.expiresAt !== undefined && p.expiresAt < now,
+        hasKey: Boolean(apiKeyEnc) || Boolean(oauth?.access_token) || p.kind === 'mock' || isKeylessUrl(p),
         keyPreview: apiKeyEnc ? maskSecret(safeDecrypt(apiKeyEnc)) : undefined
       };
     });
@@ -45,7 +52,7 @@ export class ProviderService {
       kind: input.kind,
       baseUrl: input.baseUrl,
       apiKeyEnc: input.apiKey ? encryptSecret(input.apiKey, config.appSecret) : undefined,
-      headers: input.headers,
+      headers: input.headers ? sealHeaders(input.headers, config.appSecret) : undefined,
       oauth: undefined,
       models: input.models ?? [],
       defaultModel: input.defaultModel,
@@ -76,13 +83,16 @@ export class ProviderService {
     await this.store.updateProvider(id, {
       name: patch.name,
       baseUrl: patch.baseUrl,
-      headers: patch.headers,
+      // Session headers (cookies/tokens for browser connectors) are encrypted
+      // at rest with the same AES-256-GCM scheme as API keys.
+      headers: patch.headers ? sealHeaders(patch.headers, config.appSecret) : undefined,
       models: patch.models,
       defaultModel: patch.defaultModel,
       priority: patch.priority,
       enabled: patch.enabled,
       local: patch.local,
-      priceOverride: patch.priceOverride
+      priceOverride: patch.priceOverride,
+      expiresAt: (patch as { expiresAt?: number }).expiresAt
     });
     if (patch.apiKey !== undefined) {
       await this.store.updateProvider(id, {
@@ -118,14 +128,25 @@ export class ProviderService {
   }
 
   /** Decrypted credentials for engine use (never sent to the client). */
-  async adapterCredentials(id: string): Promise<{ apiKey?: string }> {
+  async adapterCredentials(id: string): Promise<{ apiKey?: string; headers?: Record<string, string> }> {
     const p = await this.store.getProvider(id);
-    if (!p?.apiKeyEnc) return {};
-    try {
-      return { apiKey: decryptSecret(p.apiKeyEnc, config.appSecret) };
-    } catch {
-      return {};
+    if (!p) return {};
+    const out: { apiKey?: string; headers?: Record<string, string> } = {};
+    if (p.apiKeyEnc) {
+      try {
+        out.apiKey = decryptSecret(p.apiKeyEnc, config.appSecret);
+      } catch {
+        /* ignore */
+      }
     }
+    const headers = unsealHeaders(p.headers);
+    if (Object.keys(headers).length) out.headers = headers;
+    return out;
+  }
+
+  /** True when a browser-session connector's session has expired. */
+  isExpired(p: Provider): boolean {
+    return p.expiresAt !== undefined && p.expiresAt < Date.now();
   }
 
   /* ------------------------------ OAuth ---------------------------------- */
@@ -180,6 +201,11 @@ export class ProviderService {
       return { ok: false, message: (e as Error).message };
     }
   }
+}
+
+/** Decrypt a sealed header bundle for engine use (server-side only). */
+export function unsealHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  return unseal(headers, config.appSecret);
 }
 
 function safeDecrypt(enc: string): string {

@@ -149,10 +149,15 @@ export default function ProvidersPage() {
                 <div className="flex items-center gap-2">
                   {p.status ? p.status.ok ? <Wifi className="h-4 w-4 text-emerald-400" /> : <WifiOff className="h-4 w-4 text-rose-400" /> : <Server className="h-4 w-4 text-zinc-500" />}
                   <div>
-                    <div className="text-sm font-medium text-zinc-100">{p.name}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-sm font-medium text-zinc-100">{p.name}</span>
+                      <CategoryBadge provider={p} />
+                    </div>
                     <div className="text-[11px] text-zinc-500">
                       {p.kind} · priority {p.priority}
                       {p.local ? ' · local' : ''}
+                      {p.oauthConfigured ? ' · oauth' : ''}
+                      {p.expired ? ' · expired' : ''}
                     </div>
                   </div>
                 </div>
@@ -163,7 +168,13 @@ export default function ProvidersPage() {
                 <div className="flex items-center gap-1.5">
                   <KeyRound className="h-3 w-3 text-zinc-600" />
                   {p.hasKey ? p.keyPreview ?? 'credentials configured' : p.baseUrl ? 'no key (custom headers / local)' : 'no key'}
+                  {p.headerNames && p.headerNames.length > 0 && (
+                    <span className="truncate text-zinc-600">· headers: {p.headerNames.join(', ')}</span>
+                  )}
                 </div>
+                {p.expired && (
+                  <div className="text-amber-400">Session expired — refresh the connection.</div>
+                )}
                 <div className="truncate text-zinc-500">{p.defaultModel ? `${p.defaultModel} · ${p.models.length} models` : p.models.length ? `${p.models.length} models` : p.baseUrl ?? ''}</div>
                 {p.status && (
                   <div className={`truncate ${p.status.ok ? 'text-emerald-400/80' : 'text-rose-400/80'}`}>
@@ -256,4 +267,29 @@ export default function ProvidersPage() {
       )}
     </div>
   );
+}
+
+function CategoryBadge({ provider }: { provider: Provider }) {
+  const kind = provider.kind as string;
+  if (kind === 'mock') {
+    return <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-zinc-400">mock · demo</span>;
+  }
+  if (provider.local) {
+    return <span className="rounded-full bg-emerald-950 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-emerald-400">local</span>;
+  }
+  if (kind === 'web-session') {
+    return <span
+      title="Browser-session connector: uses your logged-in session through the official extension/user-session bridge — never bypasses CAPTCHA, paywalls or access controls."
+      className="cursor-help rounded-full bg-sky-950 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-sky-400"
+    >
+      web-session
+    </span>;
+  }
+  if (provider.oauthConfigured) {
+    return <span className="rounded-full bg-violet-950 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-violet-400">oauth</span>;
+  }
+  if (provider.expired) {
+    return <span className="rounded-full bg-amber-950 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-amber-400">expired</span>;
+  }
+  return <span className="rounded-full bg-indigo-950 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-indigo-400">api</span>;
 }

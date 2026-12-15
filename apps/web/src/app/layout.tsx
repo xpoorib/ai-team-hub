@@ -19,7 +19,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body className="min-h-screen bg-hub-bg text-zinc-200 antialiased">
         <Sidebar />
-        <main className="ml-60 min-h-screen px-8 py-6">{children}</main>
+        <main className="min-h-screen px-4 py-6 md:ml-60 md:px-8">{children}</main>
       </body>
     </html>
   );

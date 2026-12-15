@@ -81,6 +81,72 @@ export const PRESETS: ProviderPreset[] = [
     docsUrl: 'https://openrouter.ai/keys'
   },
   {
+    id: 'nvidia-nim',
+    label: 'NVIDIA NIM',
+    kind: 'openai',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    needsKey: true,
+    models: ['meta/llama-3.1-70b-instruct', 'meta/llama-3.1-8b-instruct', 'mistralai/mistral-large-2-instruct'],
+    defaultModel: 'meta/llama-3.1-70b-instruct',
+    description: 'NVIDIA NIM inference endpoints (OpenAI-compatible).',
+    docsUrl: 'https://build.nvidia.com/'
+  },
+  {
+    id: 'together',
+    label: 'Together AI',
+    kind: 'openai',
+    baseUrl: 'https://api.together.xyz/v1',
+    needsKey: true,
+    models: ['meta-llama/Llama-3.3-70B-Instruct-Turbo', 'Qwen/Qwen2.5-Coder-32B-Instruct', 'deepseek-ai/DeepSeek-R1'],
+    defaultModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+    description: 'Together AI — open and frontier models (OpenAI-compatible).',
+    docsUrl: 'https://api.together.ai/settings/api-keys'
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    kind: 'openai',
+    baseUrl: 'https://api.deepseek.com/v1',
+    needsKey: true,
+    models: ['deepseek-chat', 'deepseek-reasoner'],
+    defaultModel: 'deepseek-chat',
+    description: 'DeepSeek V3 chat and R1 reasoner (OpenAI-compatible).',
+    docsUrl: 'https://platform.deepseek.com/api_keys'
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral AI',
+    kind: 'openai',
+    baseUrl: 'https://api.mistral.ai/v1',
+    needsKey: true,
+    models: ['mistral-large-latest', 'mistral-small-latest', 'codestral-latest'],
+    defaultModel: 'mistral-large-latest',
+    description: 'Mistral large, small and codestral models (OpenAI-compatible).',
+    docsUrl: 'https://console.mistral.ai/api-keys'
+  },
+  {
+    id: 'cerebras',
+    label: 'Cerebras',
+    kind: 'openai',
+    baseUrl: 'https://api.cerebras.ai/v1',
+    needsKey: true,
+    models: ['llama-3.3-70b', 'llama3.1-8b'],
+    defaultModel: 'llama-3.3-70b',
+    description: 'Cerebras fast inference (OpenAI-compatible).',
+    docsUrl: 'https://cloud.cerebras.ai/'
+  },
+  {
+    id: 'fireworks',
+    label: 'Fireworks AI',
+    kind: 'openai',
+    baseUrl: 'https://api.fireworks.ai/inference/v1',
+    needsKey: true,
+    models: ['accounts/fireworks/models/llama-v3p3-70b-instruct', 'accounts/fireworks/models/qwen2p5-coder-32b-instruct'],
+    defaultModel: 'accounts/fireworks/models/llama-v3p3-70b-instruct',
+    description: 'Fireworks AI fast fine-tuned model serving (OpenAI-compatible).',
+    docsUrl: 'https://fireworks.ai/apikeys'
+  },
+  {
     id: 'ollama',
     label: 'Ollama (local)',
     kind: 'openai',

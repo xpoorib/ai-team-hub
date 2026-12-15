@@ -139,6 +139,130 @@ const MIGRATIONS: Migration[] = [
       `CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id);`,
       `CREATE INDEX IF NOT EXISTS idx_memory_project ON memory_entries(project_id);`
     ]
+  },
+  {
+    id: '002_workforce',
+    statements: [
+      // Dynamically spawned specialists
+      `ALTER TABLE agents ADD COLUMN spawned INTEGER DEFAULT 0;`,
+      // Execution checkpoints + pause/resume + jury-blocked state
+      `ALTER TABLE runs ADD COLUMN checkpoint TEXT;`,
+      `ALTER TABLE runs ADD COLUMN paused_at INTEGER;`,
+      // Provider session expiry + permission/capability metadata
+      `ALTER TABLE providers ADD COLUMN expires_at INTEGER;`,
+      `ALTER TABLE providers ADD COLUMN meta TEXT;`,
+      // Structured agent-to-agent messages
+      `CREATE TABLE IF NOT EXISTS agent_messages (
+        id TEXT PRIMARY KEY,
+        run_id TEXT,
+        project_id TEXT,
+        from_agent_id TEXT,
+        from_name TEXT NOT NULL,
+        from_role TEXT,
+        to_agent_id TEXT,
+        to_role TEXT,
+        content TEXT NOT NULL,
+        kind TEXT DEFAULT 'message',
+        task_id TEXT,
+        created_at INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_messages_run ON agent_messages(run_id);`,
+      // Independent AI Jury reviews
+      `CREATE TABLE IF NOT EXISTS reviews (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        reviewer_key TEXT NOT NULL,
+        reviewer_name TEXT NOT NULL,
+        perspective TEXT,
+        score INTEGER,
+        verdict TEXT,
+        issues TEXT,
+        summary TEXT,
+        task_id TEXT,
+        created_at INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_reviews_run ON reviews(run_id);`,
+      // Approval gates for high-impact actions
+      `CREATE TABLE IF NOT EXISTS approvals (
+        id TEXT PRIMARY KEY,
+        run_id TEXT,
+        task_id TEXT,
+        project_id TEXT,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        detail TEXT,
+        status TEXT DEFAULT 'pending',
+        decided_at INTEGER,
+        created_at INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);`,
+      // Notifications (completed tasks, approval requests, jury verdicts)
+      `CREATE TABLE IF NOT EXISTS notifications (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT,
+        run_id TEXT,
+        project_id TEXT,
+        read INTEGER DEFAULT 0,
+        created_at INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_notifications_read ON notifications(read);`,
+      // Workspace file version history
+      `CREATE TABLE IF NOT EXISTS file_versions (
+        id TEXT PRIMARY KEY,
+        file_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        path TEXT NOT NULL,
+        size INTEGER DEFAULT 0,
+        created_at INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_file_versions ON file_versions(file_id);`,
+      // Security audit log
+      `CREATE TABLE IF NOT EXISTS audit_logs (
+        id TEXT PRIMARY KEY,
+        actor TEXT,
+        action TEXT NOT NULL,
+        target TEXT,
+        detail TEXT,
+        ip TEXT,
+        created_at INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);`
+    ]
+  },
+  {
+    id: '003_accounts',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT,
+        password_hash TEXT NOT NULL,
+        role TEXT DEFAULT 'member',
+        created_at INTEGER,
+        updated_at INTEGER
+      );`,
+      `CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        token_hash TEXT UNIQUE NOT NULL,
+        user_agent TEXT,
+        created_at INTEGER,
+        expires_at INTEGER,
+        last_seen_at INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);`,
+      `CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expires_at);`,
+      `CREATE TABLE IF NOT EXISTS project_members (
+        project_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role TEXT DEFAULT 'editor',
+        created_at INTEGER,
+        PRIMARY KEY (project_id, user_id)
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_project_members_user ON project_members(user_id);`
+    ]
   }
 ];
 
@@ -150,7 +274,15 @@ export async function migrate(db: import('./types').SqlDb, log?: (m: string) => 
   for (const m of MIGRATIONS) {
     if (applied.has(m.id)) continue;
     for (const stmt of m.statements) {
-      await db.exec(stmt);
+      try {
+        await db.exec(stmt);
+      } catch (e) {
+        // Tolerate re-application of ALTER TABLE ADD COLUMN (no IF NOT EXISTS)
+        // so a partially-applied migration can be retried safely.
+        const msg = e instanceof Error ? e.message : String(e);
+        if (/duplicate column|already exists/i.test(msg)) continue;
+        throw e;
+      }
     }
     await db.run(`INSERT INTO schema_migrations (id, applied_at) VALUES (?, ?)`, [m.id, Date.now()]);
     log?.(`applied migration ${m.id}`);

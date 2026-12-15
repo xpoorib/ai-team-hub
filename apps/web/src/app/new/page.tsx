@@ -15,6 +15,7 @@ export default function NewRunPage() {
   const [files, setFiles] = useState<FileRecord[]>([]);
 
   const [projectId, setProjectId] = useState('');
+  const [jury, setJury] = useState(false);
   const [teamId, setTeamId] = useState('');
   const [prompt, setPrompt] = useState('');
   const [mode, setMode] = useState<'parallel' | 'sequential'>('parallel');
@@ -90,7 +91,7 @@ export default function NewRunPage() {
         prompt: prompt.trim(),
         mode,
         title: prompt.trim().slice(0, 80),
-        options: { webSearch, review, saveMemory, fileIds: selectedFiles }
+        options: { webSearch, review, jury, saveMemory, fileIds: selectedFiles }
       });
       router.push(`/runs/${run.id}`);
     } catch (e) {
@@ -209,6 +210,15 @@ export default function NewRunPage() {
               })}
             </div>
           )}
+        </div>
+
+        <div className="mt-4">
+          <Toggle
+            checked={jury}
+            onChange={setJury}
+            label="AI Jury review (pre-delivery)"
+            hint="Six independent reviewers + judge assess the deliverable before release — critical issues block the run and trigger automatic revision."
+          />
         </div>
 
         {error && <p className="mt-3 text-xs text-rose-400">{error}</p>}

@@ -17,8 +17,10 @@
     "build": "npm run build -w apps/server && npm run build -w apps/web",
     "start": "npm run start -w apps/server",
     "seed": "npm run seed -w apps/server",
-    "test": "npm run test -w apps/server",
-    "typecheck": "npm run typecheck -w apps/server && npm run typecheck -w apps/web"
+    "test": "npm run test -w apps/server && npm run test -w apps/mobile",
+    "typecheck": "npm run typecheck -w apps/server && npm run typecheck -w apps/web && npm run typecheck -w apps/mobile",
+    "mobile:sync": "npm run sync -w apps/mobile",
+    "mobile:android": "npm run add:android -w apps/mobile"
   },
   "devDependencies": {
     "concurrently": "^9.1.0"

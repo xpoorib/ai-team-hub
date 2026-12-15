@@ -32,3 +32,21 @@ export function maskSecret(plain: string): string {
   if (plain.length <= 8) return '••••';
   return `${plain.slice(0, 3)}…${plain.slice(-4)}`;
 }
+
+/** Seal a header bundle for at-rest storage (AES-256-GCM JSON envelope). */
+export function sealHeaders(headers: Record<string, string>, secret: string): Record<string, string> {
+  return { __enc: encryptSecret(JSON.stringify(headers), secret) };
+}
+
+/** Decrypt a sealed header bundle; returns {} when unreadable. */
+export function unsealHeaders(headers: Record<string, string> | undefined, secret: string): Record<string, string> {
+  if (!headers) return {};
+  if (typeof headers.__enc === 'string') {
+    try {
+      return JSON.parse(decryptSecret(headers.__enc, secret)) as Record<string, string>;
+    } catch {
+      return {};
+    }
+  }
+  return headers; // legacy plaintext
+}

@@ -1,4 +1,4 @@
-import type { Run, Task } from './types';
+import type { Run, Task, AgentMessage, Notification } from './types';
 
 export type RunEvent =
   | { type: 'hello' }
@@ -6,6 +6,8 @@ export type RunEvent =
   | { type: 'task'; runId: string; taskId: string; data: Task }
   | { type: 'chunk'; runId: string; taskId: string; data: { text: string } }
   | { type: 'tool'; runId: string; taskId: string; data: { tool: string; args: Record<string, unknown>; result: string; at: number } }
+  | { type: 'message'; runId: string; data: AgentMessage }
+  | { type: 'notification'; data: Notification }
   | { type: 'done'; runId: string };
 
 /** Reconnecting WebSocket that subscribes to a run room and forwards events. */

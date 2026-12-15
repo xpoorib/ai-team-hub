@@ -1,19 +1,22 @@
 import type { Store, Run, Team, Agent, Task, FileRecord } from '../db/store';
 import { buildPlannerMessages, parsePlan, heuristicPlan, computeWaves } from './planner';
-import { runTask, streamCompletion, resolveAgent, providerChain, adapterConfigFor, CancelledError } from './executor';
+import { runTask, streamCompletion, resolveAgent, providerChain, adapterConfigFor, chooseModel, CancelledError } from './executor';
 import type { EngineContext } from './executor';
 import { mergeCandidatesPrompt } from './resolver';
 import { createAdapter } from './adapters';
-import { roleLabel } from './roles';
+import { roleLabel, ROLES } from './roles';
 import { computeCost } from './pricing';
 import { redactPii } from '../util/redact';
 import type { PlanSpec, PlanTaskSpec } from './types';
+import { runJury } from './jury';
 import { createLogger } from '../util/log';
 
 const log = createLogger('engine');
 
 export class Orchestrator {
   private controllers = new Map<string, AbortController>();
+  /** Runs whose abort was requested as a pause (not a cancel). */
+  private pausing = new Set<string>();
 
   constructor(private ctx: EngineContext) {}
 
@@ -26,8 +29,57 @@ export class Orchestrator {
     return false;
   }
 
+  /** Abort execution but keep checkpointed state so the run can resume. */
+  pause(runId: string): boolean {
+    this.pausing.add(runId);
+    const c = this.controllers.get(runId);
+    if (c) {
+      c.abort();
+      return true;
+    }
+    return false;
+  }
+
   isRunning(runId: string): boolean {
     return this.controllers.has(runId);
+  }
+
+  /**
+   * Post-hoc AI Jury for an already-completed run: re-evaluates the final
+   * result with six independent reviewers + judge. Non-critical path — does
+   * not mutate run status except to `blocked` when critical issues are found.
+   */
+  async juryCompletedRun(runId: string): Promise<{ ready: boolean; score: number; summary: string; mustFix: string[]; criticalCount: number }> {
+    const { store } = this.ctx;
+    const run = await store.getRun(runId);
+    if (!run) throw new Error('Run not found');
+    if (!run.result) throw new Error('Run has no result to review');
+    const team = run.teamId ? await store.getTeam(run.teamId) : undefined;
+    if (!team) throw new Error('Run has no team');
+    this.ctx.providers = await store.listProviders();
+    const controller = new AbortController();
+    this.controllers.set(runId, controller);
+    try {
+      const outcome = await runJury({
+        run,
+        objective: run.prompt,
+        solution: run.result,
+        team,
+        ctx: this.ctx,
+        signal: controller.signal
+      });
+      if (!outcome.ready) {
+        await store.updateRun(run.id, {
+          status: 'blocked',
+          error: `AI Jury blocked delivery (score ${outcome.score}/100): ${outcome.mustFix.slice(0, 5).join('; ')}`
+        });
+      } else {
+        await store.updateRun(run.id, { error: undefined });
+      }
+      return outcome;
+    } finally {
+      this.controllers.delete(runId);
+    }
   }
 
   async executeRun(runId: string): Promise<void> {
@@ -44,7 +96,12 @@ export class Orchestrator {
       }
     } catch (e) {
       if (e instanceof CancelledError || controller.signal.aborted) {
-        await store.updateRun(runId, { status: 'cancelled', finishedAt: Date.now() });
+        if (this.pausing.has(runId)) {
+          this.pausing.delete(runId);
+          await store.updateRun(runId, { status: 'paused' });
+        } else {
+          await store.updateRun(runId, { status: 'cancelled', finishedAt: Date.now() });
+        }
         await events.emitRun(runId);
       } else {
         const message = e instanceof Error ? e.message : String(e);
@@ -54,6 +111,7 @@ export class Orchestrator {
       }
     } finally {
       this.controllers.delete(runId);
+      this.pausing.delete(runId);
       await events.emitDone(runId);
     }
   }
@@ -94,50 +152,102 @@ export class Orchestrator {
 
   private async executeTeamRun(run: Run, signal: AbortSignal): Promise<void> {
     const { store, events } = this.ctx;
-    await store.updateRun(run.id, { status: 'planning', startedAt: Date.now() });
-    await events.emitRun(run.id);
+
+    /* Resume path: plan already persisted (restart / pause-resume). */
+    const existingTasks = await store.listTasks(run.id);
+    const existingPlan = existingTasks.find((t) => t.key === 'plan' && t.status === 'done');
+    const resuming = Boolean(existingPlan);
+
+    if (resuming) {
+      await store.updateRun(run.id, { status: 'running' });
+      await events.emitRun(run.id);
+      log.info(`resuming run ${run.id} from checkpoint (${existingTasks.filter((t) => t.status === 'done').length} tasks already done)`);
+    } else {
+      await store.updateRun(run.id, { status: 'planning', startedAt: run.startedAt ?? Date.now() });
+      await events.emitRun(run.id);
+    }
 
     const { team, memoryContext, files, objective } = await this.prepare(run, signal);
     if (!team) throw new Error('Run has no team.');
 
-    /* 1. Planning — the planner agent decomposes the objective into a DAG. */
-    const plannerAgent = team.agents.find((a) => a.role === 'planner') ?? team.agents[0];
-    const planTask = await store.createTask({
-      runId: run.id,
-      agentId: plannerAgent.id,
-      agentName: plannerAgent.name,
-      role: 'planner',
-      key: 'plan',
-      title: `Decompose objective`,
-      description: 'Break the objective into subtasks and assign them to teammates.',
-      dependsOn: [],
-      status: 'running'
-    });
-    await events.emitTask(run.id, planTask);
+    /* 1. Planning — the orchestrator agent decomposes the objective into a DAG. */
+    let planTask: Task;
+    let spec: PlanSpec;
+    if (resuming && existingPlan) {
+      planTask = existingPlan;
+      spec = parsePlan(existingPlan.output ?? '') ?? {
+        tasks: existingTasks
+          .filter((t) => t.key !== 'plan')
+          .map((t) => ({ key: t.key, title: t.title, description: t.description ?? '', role: t.role, dependsOn: t.dependsOn })),
+        strategy: 'Reconstructed from persisted tasks after restart.'
+      };
+    } else {
+      const plannerAgent =
+        team.agents.find((a) => a.role === 'chief_orchestrator') ??
+        team.agents.find((a) => a.role === 'planner') ??
+        team.agents.find((a) => a.role === 'project_manager') ??
+        team.agents[0];
+      planTask = await store.createTask({
+        runId: run.id,
+        agentId: plannerAgent.id,
+        agentName: plannerAgent.name,
+        role: plannerAgent.role === 'planner' ? 'planner' : plannerAgent.role,
+        key: 'plan',
+        title: `Decompose objective`,
+        description: 'Break the objective into subtasks and assign them to teammates.',
+        dependsOn: [],
+        status: 'running'
+      });
+      await events.emitTask(run.id, planTask);
 
-    const plannerMessages = buildPlannerMessages(objective, team.agents, memoryContext);
-    const plannerOutput = await this.completeWithFailover(run.id, planTask, plannerAgent, plannerMessages, 0.2, signal);
-    await store.updateTask(planTask.id, {
-      status: 'done',
-      output: plannerOutput.text,
-      usage: plannerOutput.usage,
-      cost: this.costFor(planTask, plannerOutput.usage),
-      finishedAt: Date.now()
-    });
-    await events.emitTask(run.id, (await store.getTask(planTask.id))!);
-
-    let spec: PlanSpec | undefined = parsePlan(plannerOutput.text);
-    if (!spec) {
-      spec = heuristicPlan(team.agents);
-      await store.updateTask(planTask.id, { verdict: 'fallback' });
+      const plannerMessages = buildPlannerMessages(objective, team.agents, memoryContext);
+      const plannerOutput = await this.completeWithFailover(run.id, planTask, plannerAgent, plannerMessages, 0.2, signal);
+      await store.updateTask(planTask.id, {
+        status: 'done',
+        output: plannerOutput.text,
+        usage: plannerOutput.usage,
+        cost: this.costFor(planTask, plannerOutput.usage),
+        finishedAt: Date.now()
+      });
       await events.emitTask(run.id, (await store.getTask(planTask.id))!);
+
+      const parsed = parsePlan(plannerOutput.text);
+      if (!parsed) {
+        spec = heuristicPlan(team.agents);
+        await store.updateTask(planTask.id, { verdict: 'fallback' });
+        await events.emitTask(run.id, (await store.getTask(planTask.id))!);
+      } else {
+        spec = parsed;
+      }
+      await store.updateRun(run.id, {
+        checkpoint: { phase: 'plan', completedKeys: [], failedKeys: [], spec, at: Date.now() }
+      });
     }
 
-    /* 2. Create concrete tasks for each planned item. */
+    /* 2. Create concrete tasks for each planned item — spawning missing specialists. */
     const taskByKey = new Map<string, Task>();
     taskByKey.set('plan', planTask);
     for (const p of spec.tasks) {
-      const agent = resolveAgent(p.role, team, team.agents);
+      const prior = existingTasks.find((t) => t.key === p.key && t.key !== 'plan');
+      if (prior) {
+        // Already executed before the interruption — keep its persisted state.
+        taskByKey.set(p.key, prior);
+        continue;
+      }
+      let agent = resolveAgent(p.role, team, team.agents);
+      if (!agent) {
+        // Dynamic workforce expansion: spawn the missing specialist on this team.
+        agent = await store.addAgent(team.id, {
+          role: p.role,
+          name: roleLabel(p.role),
+          systemPrompt: ROLES[p.role]?.defaultPrompt,
+          tools: p.tools ?? ROLES[p.role]?.defaultTools ?? [],
+          spawned: true
+        });
+        team.agents.push(agent);
+        log.info(`spawned specialist ${agent.name} (${agent.role}) for run ${run.id}`);
+        await events.emitRun(run.id);
+      }
       const t = await store.createTask({
         runId: run.id,
         agentId: agent?.id,
@@ -161,6 +271,11 @@ export class Orchestrator {
     /* 3. Execute wave by wave (sequential mode: one task at a time). */
     const completed = new Map<string, Task>();
     const failedKeys = new Set<string>();
+    // Seed from persisted state so resumed runs skip finished work.
+    for (const t of allTasks) {
+      if (t.status === 'done') completed.set(t.key, t);
+      else if (t.status === 'failed' || t.status === 'skipped') failedKeys.add(t.key);
+    }
     const sequential = run.mode === 'sequential';
     const maxParallel = run.options.maxParallel ?? (sequential ? 1 : 4);
 
@@ -174,6 +289,11 @@ export class Orchestrator {
             const key = queue.shift();
             if (!key || signal.aborted) return;
             const task = taskByKey.get(key)!;
+            if (task.status === 'done') {
+              completed.set(key, task);
+              continue;
+            }
+            if (task.status === 'failed' || task.status === 'skipped') continue;
             if (failedKeys.size && task.dependsOn.some((d) => failedKeys.has(d))) {
               await store.updateTask(task.id, { status: 'skipped', error: 'Upstream task failed', finishedAt: Date.now() });
               await events.emitTask(run.id, (await store.getTask(task.id))!);
@@ -210,17 +330,58 @@ export class Orchestrator {
       }
       await Promise.all(workers);
       if (signal.aborted) throw new CancelledError();
+      // Durable checkpoint after every wave — lets a restart resume here.
+      await store.updateRun(run.id, {
+        checkpoint: {
+          phase: 'waves',
+          completedKeys: [...completed.keys()],
+          failedKeys: [...failedKeys],
+          at: Date.now()
+        }
+      });
     }
 
     /* 4. Review-driven revision: if the reviewer said "revise", give the writer one more pass. */
-    const writerTask = allTasks.find((t) => t.role === 'writer' && t.status === 'done');
-    const reviewerTask = allTasks.find((t) => t.role === 'reviewer' && t.status === 'done');
+    const writerTask = allTasks.find((t) => (t.role === 'writer' || t.role === 'technical_writer') && t.status === 'done');
+    const reviewerTask = allTasks.find((t) => ['reviewer', 'code_reviewer'].includes(t.role) && t.status === 'done');
     if (writerTask && reviewerTask?.verdict === 'revise' && run.options.review !== false && !signal.aborted) {
       await this.revise(run, writerTask, reviewerTask, objective, memoryContext, files, team, signal);
     }
 
-    /* 5. Final result + memory + cost rollup. */
-    await this.finalize(run, completed, failedKeys);
+    /* 5. Independent AI Jury (opt-in): six reviewers → judge → maybe block. */
+    let blockedReason: string | undefined;
+    if (run.options.jury && !signal.aborted) {
+      let solutionTask =
+        allTasks.find((t) => (t.role === 'writer' || t.role === 'technical_writer') && t.status === 'done') ??
+        [...completed.values()].filter((t) => t.output).sort((a, b) => (b.finishedAt ?? 0) - (a.finishedAt ?? 0))[0];
+      for (let round = 0; round < 2 && !signal.aborted; round++) {
+        if (!solutionTask?.output) break;
+        await store.updateRun(run.id, { checkpoint: { phase: 'jury', completedKeys: [...completed.keys()], failedKeys: [...failedKeys], at: Date.now() } });
+        const outcome = await runJury({
+          run,
+          objective,
+          solution: solutionTask.output,
+          team,
+          ctx: this.ctx,
+          signal
+        });
+        log.info(`jury round ${round + 1} for run ${run.id}: ready=${outcome.ready} score=${outcome.score} critical=${outcome.criticalCount}`);
+        if (outcome.ready) break;
+        // Revision round: the writer addresses the jury's must-fix list.
+        if (round === 0 && solutionTask && outcome.mustFix.length && !signal.aborted) {
+          const feedback = `The independent AI Jury blocked delivery. Score ${outcome.score}/100. You MUST address every item:\n${outcome.mustFix.map((m) => `- ${m}`).join('\n')}\n\nJudge summary: ${outcome.summary}`;
+          await this.revise(run, solutionTask, { ...solutionTask, output: feedback }, objective, memoryContext, files, team, signal);
+          solutionTask = (await store.getTask(solutionTask.id)) ?? solutionTask;
+          if (solutionTask.status !== 'done') break;
+          continue;
+        }
+        blockedReason = `AI Jury blocked delivery (score ${outcome.score}/100, ${outcome.criticalCount} critical). Must fix: ${outcome.mustFix.slice(0, 5).join('; ') || 'see reviews'}`;
+        break;
+      }
+    }
+
+    /* 6. Final result + memory + cost rollup. */
+    await this.finalize(run, completed, failedKeys, blockedReason);
   }
 
   private async revise(
@@ -363,10 +524,11 @@ export class Orchestrator {
     let lastError: unknown;
     for (const provider of chain) {
       try {
+        const chosenModel = chooseModel(agent, provider, task.role);
         await this.ctx.store.updateTask(task.id, {
           providerId: provider.id,
           providerName: provider.name,
-          model: agent.model || provider.defaultModel || provider.models[0] || 'default',
+          model: chosenModel,
           status: 'running',
           startedAt: Date.now()
         });
@@ -374,7 +536,7 @@ export class Orchestrator {
         const adapter = createAdapter(adapterConfigFor(provider, undefined));
         const out = await streamCompletion(
           adapter,
-          { messages, model: agent.model || provider.defaultModel || provider.models[0] || 'default', temperature, maxTokens: 1600, signal },
+          { messages, model: chosenModel, temperature, maxTokens: 1600, signal },
           (chunk) => this.ctx.events.emitChunk(runId, task.id, chunk)
         );
         return out;
@@ -392,7 +554,7 @@ export class Orchestrator {
     return computeCost(usage, task.model ?? provider?.defaultModel, provider?.priceOverride);
   }
 
-  private async finalize(run: Run, completed: Map<string, Task>, failedKeys: Set<string>): Promise<void> {
+  private async finalize(run: Run, completed: Map<string, Task>, failedKeys: Set<string>, blockedReason?: string): Promise<void> {
     const { store, events } = this.ctx;
     const tasks = await store.listTasks(run.id);
     const usage = tasks.reduce(
@@ -420,8 +582,8 @@ export class Orchestrator {
       result = anyDone?.output;
     }
 
-    const status = result ? 'completed' : failedKeys.size ? 'failed' : 'completed';
-    const error = result ? undefined : failedKeys.size ? 'All tasks failed' : 'No output produced';
+    const status = blockedReason ? 'blocked' : result ? 'completed' : failedKeys.size ? 'failed' : 'completed';
+    const error = blockedReason ?? (result ? undefined : failedKeys.size ? 'All tasks failed' : 'No output produced');
 
     if (run.projectId && run.options.saveMemory && result) {
       await store.addMemory({

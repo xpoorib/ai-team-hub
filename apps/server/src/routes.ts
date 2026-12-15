@@ -9,10 +9,17 @@ import type { RunService } from './services/runs';
 import type { UsageService } from './services/usage';
 import type { SettingsService } from './services/settings';
 import { PRESETS } from './core/presets';
-import { ROLES } from './core/roles';
+import { ROLES, ALL_ROLES } from './core/roles';
 import { webSearch } from './core/search';
 import { buildMarkdown } from './services/runs';
 import { buildPdf } from './services/export';
+import type { WorkspaceService } from './services/workspace';
+import type { ApprovalService } from './services/approvals';
+import type { AuthService } from './services/auth';
+import { extractToken, sessionCookie } from './services/auth';
+import type { WsHub } from './ws';
+import { JURY_PERSPECTIVES } from './core/jury';
+import { capabilitiesFor, taskTypeForRole, selectModel } from './core/router';
 import { config } from './config';
 import { newId } from './util/id';
 import { createLogger } from './util/log';
@@ -43,9 +50,13 @@ export function buildRouter(deps: {
   usage: UsageService;
   settings: SettingsService;
   tools: ToolRegistry;
+  workspace?: WorkspaceService;
+  approvals?: ApprovalService;
+  hub?: WsHub;
+  auth?: AuthService;
   webOrigin?: string;
 }): Router {
-  const { store, providers, runs, usage, settings } = deps;
+  const { store, providers, runs, usage, settings, workspace, approvals, hub, auth } = deps;
   const api = Router();
 
   const uploadDir = path.join(config.dataDir, 'uploads');
@@ -67,7 +78,52 @@ export function buildRouter(deps: {
   });
 
   api.get('/meta', (_req, res) => {
-    res.json({ presets: PRESETS, roles: ROLES, searchProvider: config.searchProvider });
+    res.json({ presets: PRESETS, roles: ROLES, roleOrder: ALL_ROLES, searchProvider: config.searchProvider, juryPerspectives: JURY_PERSPECTIVES.map((p) => ({ key: p.key, name: p.name })) });
+  });
+
+  /* -------------------------------- auth --------------------------------- */
+
+  api.get('/auth/config', async (_req, res) => {
+    const count = auth ? await auth.userCount() : 0;
+    res.json({ registered: count > 0, allowRegistration: config.allowRegistration });
+  });
+
+  api.post('/auth/register', async (req, res) => {
+    if (!auth) throw new HttpError(500, 'Auth not configured');
+    const body = parse(z.object({ email: z.string().max(200), password: z.string().min(8).max(200), name: z.string().max(80).optional() }), req.body);
+    const count = await auth.userCount();
+    if (count > 0 && !config.allowRegistration) throw new HttpError(403, 'Registration is disabled');
+    if (count > 0) {
+      // later registrations require an authenticated admin
+      const user = (req as unknown as { user?: { role: string } }).user;
+      if (!user || user.role !== 'admin') throw new HttpError(403, 'Only admins can create accounts');
+    }
+    const result = await auth.register(body.email, body.password, body.name);
+    if (!result.ok) throw new HttpError(400, result.error ?? 'Registration failed');
+    res.setHeader('set-cookie', sessionCookie(result.token!));
+    res.status(201).json({ user: result.user });
+  });
+
+  api.post('/auth/login', async (req, res) => {
+    if (!auth) throw new HttpError(500, 'Auth not configured');
+    const ip = req.ip ?? 'unknown';
+    if (!auth.checkLoginRate(ip)) throw new HttpError(429, 'Too many login attempts — try again in a minute');
+    const body = parse(z.object({ email: z.string().max(200), password: z.string().max(200) }), req.body);
+    const result = await auth.login(body.email, body.password, req.headers['user-agent']);
+    if (!result.ok) throw new HttpError(401, result.error ?? 'Login failed');
+    res.setHeader('set-cookie', sessionCookie(result.token!));
+    res.json({ user: result.user, token: result.token });
+  });
+
+  api.post('/auth/logout', async (req, res) => {
+    await auth?.logout(extractToken(req as never));
+    res.setHeader('set-cookie', 'hub_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+    res.json({ ok: true });
+  });
+
+  api.get('/auth/me', async (req, res) => {
+    const user = await auth?.me(extractToken(req as never));
+    res.json({ user: user ?? null });
   });
 
   /* ------------------------------ providers ------------------------------ */
@@ -109,6 +165,23 @@ export function buildRouter(deps: {
 
   api.post('/providers/:id/test', async (req, res) => {
     res.json(await providers.test(req.params.id));
+  });
+
+  /** Capability detection + health for a provider (never exposes secrets). */
+  api.get('/providers/:id/capabilities', async (req, res) => {
+    const p = await providers.get(req.params.id);
+    if (!p) throw new HttpError(404, 'Provider not found');
+    const expired = p.expiresAt !== undefined && p.expiresAt < Date.now();
+    res.json({
+      providerId: p.id,
+      kind: p.kind,
+      category: providerCategory(p),
+      expired,
+      expiresAt: p.expiresAt,
+      health: p.status,
+      models: p.models.map((m) => ({ ...capabilitiesFor(m), price: p.priceOverride?.[m] })),
+      rateLimitHint: p.status?.message?.includes('429') ? 'rate-limited' : 'ok'
+    });
   });
 
   /* OAuth (Google / Gemini as reference implementation) */
@@ -271,6 +344,7 @@ export function buildRouter(deps: {
         saveMemory: z.boolean().optional(),
         maxParallel: z.number().int().min(1).max(8).optional(),
         fileIds: z.array(z.string()).max(10).optional(),
+        jury: z.boolean().optional(),
         targets: z.array(z.object({ providerId: z.string(), model: z.string().max(120) })).max(6).optional(),
         mergeWith: z.object({ providerId: z.string(), model: z.string().max(120) }).optional()
       })
@@ -297,6 +371,35 @@ export function buildRouter(deps: {
 
   api.post('/runs/:id/cancel', async (req, res) => {
     res.json(await runs.cancel(req.params.id));
+  });
+
+  api.post('/runs/:id/pause', async (req, res) => {
+    res.json(await runs.pause(req.params.id));
+  });
+
+  api.post('/runs/:id/resume', async (req, res) => {
+    res.json(await runs.resume(req.params.id));
+  });
+
+  /** Independent AI Jury on an already-completed run (post-hoc evaluation). */
+  api.post('/runs/:id/jury', async (req, res) => {
+    const detail = await runs.detail(req.params.id);
+    if (!detail) throw new HttpError(404, 'Run not found');
+    if (detail.run.kind !== 'team') throw new HttpError(400, 'Jury only applies to team runs');
+    const outcome = await runs.runPostHocJury(detail.run);
+    res.json(outcome);
+  });
+
+  api.get('/runs/:id/reviews', async (req, res) => {
+    const run = await store.getRun(req.params.id);
+    if (!run) throw new HttpError(404, 'Run not found');
+    res.json(await store.listReviews(run.id));
+  });
+
+  api.get('/runs/:id/messages', async (req, res) => {
+    const run = await store.getRun(req.params.id);
+    if (!run) throw new HttpError(404, 'Run not found');
+    res.json(await store.listMessages({ runId: run.id }));
   });
 
   api.get('/runs/:id/export', async (req, res) => {
@@ -371,6 +474,112 @@ export function buildRouter(deps: {
     res.json({ ok: true });
   });
 
+  /* ------------------------------ approvals ------------------------------ */
+
+  api.get('/approvals', async (req, res) => {
+    if (!approvals) return res.json([]);
+    res.json(await approvals.list({ status: req.query.status as 'pending' | undefined, runId: req.query.runId as string | undefined }));
+  });
+
+  api.post('/approvals/:id/decide', async (req, res) => {
+    if (!approvals) throw new HttpError(400, 'Approval service not configured');
+    const body = parse(z.object({ decision: z.enum(['approved', 'rejected']) }), req.body);
+    const result = await approvals.decide(req.params.id, body.decision);
+    if (!result) throw new HttpError(404, 'Approval not found');
+    await store.audit({ action: `approval.${body.decision}`, target: req.params.id });
+    res.json(result);
+  });
+
+  /* ---------------------------- notifications ---------------------------- */
+
+  api.get('/notifications', async (req, res) => {
+    res.json(await store.listNotifications({ unreadOnly: req.query.unread === '1', limit: Number(req.query.limit ?? 100) }));
+  });
+
+  api.post('/notifications/:id/read', async (req, res) => {
+    await store.markNotificationRead(req.params.id);
+    res.json({ ok: true });
+  });
+
+  api.post('/notifications/read-all', async (_req, res) => {
+    await store.markAllNotificationsRead();
+    res.json({ ok: true });
+  });
+
+  /* -------------------------------- audit -------------------------------- */
+
+  api.get('/audit', async (_req, res) => {
+    res.json(await store.listAudit(200));
+  });
+
+  /* ------------------------- project workspaces -------------------------- */
+
+  api.get('/projects/:id/files/tree', async (req, res) => {
+    if (!workspace) throw new HttpError(400, 'Workspace service not configured');
+    const project = await store.getProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found');
+    res.json(workspace.list(project.id, String(req.query.path ?? '.'), Math.min(Number(req.query.depth ?? 4), 8)));
+  });
+
+  api.get('/projects/:id/files/content', async (req, res) => {
+    if (!workspace) throw new HttpError(400, 'Workspace service not configured');
+    const p = String(req.query.path ?? '');
+    try {
+      res.json({ path: p, content: workspace.read(req.params.id, p) });
+    } catch (e) {
+      throw new HttpError(404, (e as Error).message);
+    }
+  });
+
+  api.put('/projects/:id/files', async (req, res) => {
+    if (!workspace) throw new HttpError(400, 'Workspace service not configured');
+    const body = parse(z.object({ path: z.string().min(1).max(400), content: z.string().max(2_000_000) }), req.body);
+    const project = await store.getProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found');
+    const result = workspace.write(project.id, body.path, body.content);
+    await store.audit({ action: 'workspace.write', target: `${project.id}:${result.path}` });
+    res.status(201).json(result);
+  });
+
+  api.delete('/projects/:id/files', async (req, res) => {
+    if (!workspace) throw new HttpError(400, 'Workspace service not configured');
+    const p = String(req.query.path ?? '');
+    try {
+      workspace.remove(req.params.id, p);
+      await store.audit({ action: 'workspace.delete', target: `${req.params.id}:${p}` });
+      res.json({ ok: true });
+    } catch (e) {
+      throw new HttpError(400, (e as Error).message);
+    }
+  });
+
+  api.post('/projects/:id/exec', async (req, res) => {
+    if (!workspace) throw new HttpError(400, 'Workspace service not configured');
+    const body = parse(
+      z.object({ command: z.string().max(40), args: z.array(z.string().max(200)).max(6).optional() }),
+      req.body
+    );
+    const result = await workspace.exec(req.params.id, body.command, body.args ?? [], { timeoutMs: 60_000 });
+    await store.audit({ action: 'workspace.exec', target: `${req.params.id}:${result.command}`, detail: `exit ${result.code}` });
+    res.json(result);
+  });
+
+  api.get('/projects/:id/export', async (req, res) => {
+    if (!workspace) throw new HttpError(400, 'Workspace service not configured');
+    const project = await store.getProject(req.params.id);
+    if (!project) throw new HttpError(404, 'Project not found');
+    const buf = workspace.zip(project.id);
+    res.setHeader('content-type', 'application/zip');
+    res.setHeader('content-disposition', `attachment; filename="${project.name.replace(/[^\w.-]+/g, '_')}.zip"`);
+    res.send(buf);
+  });
+
+  api.post('/projects/:id/snapshot', async (req, res) => {
+    if (!workspace) throw new HttpError(400, 'Workspace service not configured');
+    const body = parse(z.object({ message: z.string().max(200).optional() }), req.body ?? {});
+    res.json(await workspace.gitSnapshot(req.params.id, body.message ?? 'AI Team Hub snapshot'));
+  });
+
   /* -------------------------------- usage -------------------------------- */
 
   api.get('/usage/summary', async (req, res) => {
@@ -409,6 +618,15 @@ export function buildRouter(deps: {
   });
 
   return api;
+}
+
+/** Explicit provider category for the UI (api · oauth · browser_session · local · mock). */
+function providerCategory(p: { kind: string; local: boolean; oauth?: Record<string, string>; baseUrl?: string }): string {
+  if (p.kind === 'mock') return 'mock';
+  if (p.kind === 'web-session') return 'browser_session';
+  if (p.local || (p.baseUrl && /localhost|127\.0\.0\.1/.test(p.baseUrl))) return 'local';
+  if (p.oauth?.access_token || p.oauth?.clientId) return 'oauth';
+  return 'api';
 }
 
 export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction): void {

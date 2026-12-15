@@ -9,6 +9,9 @@ import { UsageService } from './services/usage';
 import { SettingsService } from './services/settings';
 import { Orchestrator } from './core/engine';
 import { ToolRegistry } from './core/tools';
+import { WorkspaceService } from './services/workspace';
+import { ApprovalService } from './services/approvals';
+import { AuthService } from './services/auth';
 import { buildApp } from './app';
 import { WsHub } from './ws';
 import { createQueue } from './queue';
@@ -23,7 +26,16 @@ async function main(): Promise<void> {
   const settingsService = new SettingsService(store);
   const settings = await settingsService.get();
   const providers = new ProviderService(store);
-  const tools = new ToolRegistry({ store, searchProvider: settings.searchProvider, searchKeys: { tavily: settings.tavilyKey, brave: settings.braveKey } });
+  const workspace = new WorkspaceService();
+  const approvals = new ApprovalService(store, undefined);
+  const tools = new ToolRegistry({
+    store,
+    searchProvider: settings.searchProvider,
+    searchKeys: { tavily: settings.tavilyKey, brave: settings.braveKey },
+    workspace,
+    requestApproval: (req) =>
+      approvals.request({ ...req, timeoutMs: 10 * 60_000 })
+  });
 
   // Ensure the built-in Mock provider exists so the hub demos without keys.
   const existing = await store.listProviders();
@@ -41,7 +53,13 @@ async function main(): Promise<void> {
     log.info('created built-in Mock provider');
   }
 
-  const hub = new WsHub(store, config.hubToken ? (t) => t === config.hubToken : undefined);
+  const auth = new AuthService(store);
+  const hub = new WsHub(store, async (t) => {
+    if (config.hubToken && t === config.hubToken) return true;
+    if (await auth.userCount()) return Boolean(await auth.resolve(t));
+    return true; // bootstrap mode
+  });
+  approvals.emitNotification = (n) => hub.emitNotification(n);
   const orchestrator = new Orchestrator({
     store,
     events: hub,
@@ -57,7 +75,12 @@ async function main(): Promise<void> {
   const runService = new RunService(store, orchestrator, queue);
   runService.startWorkers();
 
-  const app = buildApp({ store, providers, runs: runService, usage: new UsageService(store), settings: settingsService, tools });
+  // Survive restarts: re-queue runs that were in flight when the process died.
+  runService.recoverInterrupted()
+    .then((n) => { if (n) log.info(`recovered ${n} interrupted run(s)`); })
+    .catch((e) => log.warn(`recovery failed: ${(e as Error).message}`));
+
+  const app = buildApp({ store, providers, runs: runService, usage: new UsageService(store), settings: settingsService, tools, workspace, approvals, hub, auth });
 
   // The gateway proxies everything that is not /api to the Next.js web app.
   const proxy = httpProxy.createProxyServer({ target: config.nextOrigin, ws: false });

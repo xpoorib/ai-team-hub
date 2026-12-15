@@ -2,20 +2,23 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
-import { Ban, Download, FileDown, ThumbsUp, Layers } from 'lucide-react';
+import { Ban, Download, FileDown, ThumbsUp, Layers, Pause, Play, Scale, MessagesSquare, RefreshCw } from 'lucide-react';
 import { api } from '@/lib/api';
 import { connectToRun, fmtCost, fmtDuration, fmtTokens } from '@/lib/client';
 import { useRunStore } from '@/lib/runStore';
 import { FlowGraph } from '@/components/FlowGraph';
 import { MarkdownView } from '@/components/MarkdownView';
-import { Button, Card, RoleBadge, Spinner, StatusPill } from '@/components/ui';
-import type { Run, Task } from '@/lib/types';
+import { Button, Card, RoleBadge, Spinner, StatusPill, EmptyState } from '@/components/ui';
+import type { Run, Task, Review, AgentMessage } from '@/lib/types';
 
 export default function RunDetailPage() {
   const params = useParams<{ id: string }>();
   const { run, tasks, streams, live, connected, setRun, setTasks, applyEvent, reset } = useRunStore();
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [tab, setTab] = useState<'result' | 'tasks' | 'cost'>('result');
+  const [tab, setTab] = useState<'result' | 'tasks' | 'cost' | 'jury' | 'messages'>('result');
+  const [reviews, setReviews] = useState<Review[]>([]);
+  const [messages, setMessages] = useState<AgentMessage[]>([]);
+  const [juryBusy, setJuryBusy] = useState(false);
   const disconnectRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -37,11 +40,60 @@ export default function RunDetailPage() {
   const selected = tasks.find((t) => t.id === selectedId) ?? null;
   const writer = tasks.find((t) => t.role === 'writer' && t.status === 'done');
   const isActive = run ? ['queued', 'planning', 'running'].includes(run.status) : false;
+  const isPaused = run?.status === 'paused';
+  const isTeam = run?.kind === 'team';
   const isCompare = run?.kind === 'compare';
   const candidates = useMemo(() => tasks.filter((t) => t.key.startsWith('c')).sort((a, b) => a.createdAt - b.createdAt), [tasks]);
   const mergeTask = tasks.find((t) => t.key === 'merge');
 
   const duration = run ? (run.finishedAt ?? Date.now()) - (run.startedAt ?? run.createdAt) : 0;
+
+  const pauseRun = async () => {
+    try {
+      await api.post(`/runs/${params.id}/pause`);
+      if (run) setRun({ ...run, status: 'paused' });
+    } catch (e) { alert((e as Error).message); }
+  };
+
+  const resumeRun = async () => {
+    try {
+      await api.post(`/runs/${params.id}/resume`);
+      if (run) setRun({ ...run, status: 'running' });
+    } catch (e) { alert((e as Error).message); }
+  };
+
+  const runPostHocJury = async () => {
+    setJuryBusy(true);
+    try {
+      await api.post(`/runs/${params.id}/jury`);
+      const revs = await api.get<Review[]>(`/runs/${params.id}/reviews`);
+      setReviews(revs);
+      const fresh = await api.get<{ run: Run }>(`/runs/${params.id}`);
+      setRun(fresh.run);
+      setTab('jury');
+    } catch (e) {
+      alert((e as Error).message);
+    } finally {
+      setJuryBusy(false);
+    }
+  };
+
+  const loadReviewsAndMessages = async () => {
+    try {
+      const [revs, msgs] = await Promise.all([
+        api.get<Review[]>(`/runs/${params.id}/reviews`),
+        api.get<AgentMessage[]>(`/runs/${params.id}/messages`)
+      ]);
+      setReviews(revs);
+      setMessages(msgs);
+    } catch { /* endpoints may 404 on old runs */ }
+  };
+
+  useEffect(() => {
+    if (!run) return;
+    if (run.kind === 'team') loadReviewsAndMessages();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [run?.id, run?.status]);
 
   const vote = async (taskId: string, delta: number) => {
     await api.post(`/runs/${params.id}/tasks/${taskId}/vote`, { vote: delta });
@@ -69,8 +121,23 @@ export default function RunDetailPage() {
         </div>
         <div className="no-print flex items-center gap-1.5">
           {isActive && (
+            <Button size="sm" onClick={pauseRun}>
+              <Pause className="h-3.5 w-3.5" /> Pause
+            </Button>
+          )}
+          {isPaused && (
+            <Button variant="primary" size="sm" onClick={resumeRun}>
+              <Play className="h-3.5 w-3.5" /> Resume
+            </Button>
+          )}
+          {isActive && (
             <Button variant="danger" size="sm" onClick={cancel}>
               <Ban className="h-3.5 w-3.5" /> Cancel
+            </Button>
+          )}
+          {isTeam && !isActive && !isPaused && run.status !== 'blocked' && (
+            <Button size="sm" onClick={runPostHocJury} disabled={juryBusy} title="Evaluate an already-delivered result with the AI Jury">
+              {juryBusy ? <Spinner /> : <Scale className="h-3.5 w-3.5" />} Run jury
             </Button>
           )}
           <a href={`/api/v1/runs/${run.id}/export?format=md`} target="_blank">
@@ -109,13 +176,21 @@ export default function RunDetailPage() {
             {/* final result */}
             <Card className="mt-4">
               <div className="flex items-center gap-1 border-b border-hub-border px-3 py-2">
-                {(['result', 'tasks', 'cost'] as const).map((t) => (
+                {(['result', 'tasks', 'cost', 'jury', 'messages'] as const).map((t) => (
                   <button
                     key={t}
                     onClick={() => setTab(t)}
-                    className={`rounded-md px-3 py-1.5 text-xs font-medium capitalize ${tab === t ? 'bg-indigo-500/10 text-indigo-300' : 'text-zinc-400 hover:text-zinc-200'}`}
+                    className={`flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium capitalize ${tab === t ? 'bg-indigo-500/10 text-indigo-300' : 'text-zinc-400 hover:text-zinc-200'}`}
                   >
+                    {t === 'jury' && <Scale className="h-3 w-3" />}
+                    {t === 'messages' && <MessagesSquare className="h-3 w-3" />}
                     {t}
+                    {t === 'jury' && reviews.length > 0 && (
+                      <span className="rounded-full bg-zinc-800 px-1.5 text-[10px] text-zinc-400">{reviews.length}</span>
+                    )}
+                    {t === 'messages' && messages.length > 0 && (
+                      <span className="rounded-full bg-zinc-800 px-1.5 text-[10px] text-zinc-400">{messages.length}</span>
+                    )}
                   </button>
                 ))}
                 {tab === 'result' && writer && (
@@ -159,6 +234,40 @@ export default function RunDetailPage() {
                       </div>
                     ))}
                   </div>
+                )}
+                {tab === 'jury' && (
+                  <JuryPanel
+                    reviews={reviews}
+                    busy={juryBusy}
+                    onRerun={runPostHocJury}
+                    canRun={!isActive && !isPaused}
+                  />
+                )}
+                {tab === 'messages' && (
+                  messages.length === 0 ? (
+                    <EmptyState
+                      icon={<MessagesSquare className="h-8 w-8" />}
+                      title="No agent messages yet"
+                      hint="Agents exchange messages during team runs (send_message tool) and the orchestrator dispatches clarifying questions through the inbox."
+                    />
+                  ) : (
+                    <div className="space-y-2">
+                      {messages.map((m) => (
+                        <div key={m.id} className="rounded-lg border border-hub-border px-3 py-2">
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="font-medium text-zinc-300">{m.fromName}</span>
+                            <span className="text-zinc-600">→</span>
+                            <span className="font-medium text-zinc-300">{m.toRole ?? 'team'}</span>
+                            <span className="ml-auto text-[10px] text-zinc-600">
+                              {new Date(m.createdAt).toLocaleString()}
+                            </span>
+                          </div>
+                          <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-zinc-400">{m.content}</p>
+                          <div className="mt-1.5 text-[10px] uppercase tracking-wide text-zinc-600">{m.kind}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )
                 )}
               </div>
             </Card>
@@ -218,6 +327,77 @@ export default function RunDetailPage() {
               )}
             </Card>
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function JuryPanel({ reviews, busy, onRerun, canRun }: { reviews: Review[]; busy: boolean; onRerun: () => void; canRun: boolean }) {
+  const judge = reviews.find((r) => r.reviewerKey === 'judge');
+  const reviewers = reviews.filter((r) => r.reviewerKey !== 'judge');
+  if (reviews.length === 0) {
+    return (
+      <EmptyState
+        icon={<Scale className="h-8 w-8" />}
+        title="No jury reviews for this run"
+        hint={canRun ? 'Evaluate this run post-hoc with the independent jury.' : 'Enable the AI Jury toggle when starting a run to review the deliverable before release.'}
+        action={canRun ? <Button size="sm" onClick={onRerun} disabled={busy}>{busy ? <Spinner /> : <RefreshCw className="h-3.5 w-3.5" />} Run jury now</Button> : undefined}
+      />
+    );
+  }
+  return (
+    <div className="space-y-3">
+      {judge && (
+        <div className={`rounded-xl border p-4 ${judge.verdict === 'ready' ? 'border-emerald-800/50 bg-emerald-950/20' : 'border-red-900/60 bg-red-950/20'}`}>
+          <div className="flex items-center gap-2">
+            <Scale className={`h-5 w-5 ${judge.verdict === 'ready' ? 'text-emerald-400' : 'text-red-400'}`} />
+            <span className="text-sm font-semibold text-zinc-100">
+              {judge.verdict === 'ready' ? 'Judge: Ready for delivery' : 'Judge: Delivery blocked'}
+            </span>
+            {typeof judge.score === 'number' && (
+              <span className="ml-auto text-xl font-bold tabular-nums text-zinc-100">{judge.score}<span className="text-xs font-normal text-zinc-500">/100</span></span>
+            )}
+          </div>
+          {judge.summary && <p className="mt-2 text-sm leading-relaxed text-zinc-400">{judge.summary}</p>}
+          {judge.issues.length > 0 && (
+            <ul className="mt-2 space-y-1">
+              {judge.issues.map((i, idx) => (
+                <li key={idx} className="text-xs text-red-300">• [{i.severity}] {i.title}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      <div className="grid gap-3 md:grid-cols-2">
+        {reviewers.map((r) => (
+          <div key={r.id} className="rounded-lg border border-hub-border p-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium text-zinc-200">{r.reviewerName}</span>
+              <div className="flex items-center gap-2">
+                {typeof r.score === 'number' && <span className={`text-sm font-bold tabular-nums ${r.score >= 70 ? 'text-emerald-400' : 'text-amber-400'}`}>{r.score}</span>}
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase ${r.verdict === 'block' ? 'bg-red-950 text-red-300' : 'bg-emerald-950 text-emerald-300'}`}>
+                  {r.verdict === 'block' ? 'block' : 'pass'}
+                </span>
+              </div>
+            </div>
+            {r.summary && <p className="mt-1.5 text-xs leading-relaxed text-zinc-500">{r.summary}</p>}
+            {r.issues.length > 0 && (
+              <ul className="mt-1.5 space-y-0.5">
+                {r.issues.slice(0, 4).map((i, idx) => (
+                  <li key={idx} className="text-[11px]">
+                    <span className={i.severity === 'critical' ? 'text-red-400' : i.severity === 'major' ? 'text-amber-400' : 'text-zinc-500'}>[{i.severity}]</span>{' '}
+                    <span className="text-zinc-400">{i.title}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        ))}
+      </div>
+      {canRun && (
+        <div className="flex justify-end">
+          <Button size="sm" onClick={onRerun} disabled={busy}>{busy ? <Spinner /> : <RefreshCw className="h-3.5 w-3.5" />} Re-run jury</Button>
         </div>
       )}
     </div>

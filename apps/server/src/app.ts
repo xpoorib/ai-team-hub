@@ -6,6 +6,10 @@ import type { RunService } from './services/runs';
 import type { UsageService } from './services/usage';
 import type { SettingsService } from './services/settings';
 import type { ToolRegistry } from './core/tools';
+import type { WorkspaceService } from './services/workspace';
+import type { ApprovalService } from './services/approvals';
+import type { WsHub } from './ws';
+import { AuthService, extractToken } from './services/auth';
 import { config } from './config';
 
 export interface AppDeps {
@@ -15,6 +19,10 @@ export interface AppDeps {
   usage: UsageService;
   settings: SettingsService;
   tools: ToolRegistry;
+  workspace?: WorkspaceService;
+  approvals?: ApprovalService;
+  hub?: WsHub;
+  auth?: AuthService;
 }
 
 export function buildApp(deps: AppDeps): Express {
@@ -36,6 +44,27 @@ export function buildApp(deps: AppDeps): Express {
     res.status(401).json({ error: 'Unauthorized: set Authorization: Bearer <HUB_TOKEN>' });
   });
 
+  // Account auth: once any user exists, /api/v1 requires a live session
+  // (or the shared HUB_TOKEN above). Open mode when zero users exist.
+  const auth = deps.auth ?? new AuthService(deps.store);
+  app.use('/api/v1', async (req, res, next) => {
+    try {
+      const openEndpoints = ['/health', '/meta', '/auth/register', '/auth/login', '/auth/config'];
+      if (openEndpoints.some((p) => req.path === p || req.path.startsWith(p + '/'))) return next();
+      const count = await auth.userCount();
+      if (count === 0) return next(); // bootstrap mode — no accounts yet
+      const user = await auth.resolve(extractToken(req as never));
+      if (!user) {
+        res.status(401).json({ error: 'Unauthorized: log in to continue' });
+        return;
+      }
+      (req as unknown as { user?: typeof user }).user = user;
+      next();
+    } catch (e) {
+      next(e);
+    }
+  });
+
   app.use(
     '/api/v1',
     buildRouter({
@@ -44,7 +73,11 @@ export function buildApp(deps: AppDeps): Express {
       runs: deps.runs,
       usage: deps.usage,
       settings: deps.settings,
-      tools: deps.tools
+      tools: deps.tools,
+      workspace: deps.workspace,
+      approvals: deps.approvals,
+      hub: deps.hub,
+      auth
     })
   );
 

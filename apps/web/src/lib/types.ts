@@ -1,6 +1,66 @@
-export type AgentRole = 'planner' | 'researcher' | 'fact_checker' | 'coder' | 'reviewer' | 'designer' | 'writer';
+export type AgentRole =
+  | 'chief_orchestrator' | 'project_manager' | 'researcher' | 'fact_checker'
+  | 'software_architect' | 'frontend_developer' | 'backend_developer' | 'android_developer'
+  | 'uiux_designer' | 'database_engineer' | 'qa_engineer' | 'security_auditor'
+  | 'code_reviewer' | 'technical_writer' | 'data_analyst' | 'creative_agent'
+  | 'deployment_engineer'
+  | 'planner' | 'coder' | 'reviewer' | 'designer' | 'writer';
+
+export interface Review {
+  id: string;
+  runId: string;
+  reviewerKey: string;
+  reviewerName: string;
+  perspective?: string;
+  score?: number;
+  verdict?: string;
+  issues: Array<{ severity: 'critical' | 'major' | 'minor'; title: string; detail?: string }>;
+  summary?: string;
+  taskId?: string;
+  createdAt: number;
+}
+
+export interface AgentMessage {
+  id: string;
+  runId?: string;
+  fromName: string;
+  fromRole?: string;
+  toRole?: string;
+  content: string;
+  kind: string;
+  createdAt: number;
+}
+
+export interface Notification {
+  id: string;
+  kind: string;
+  title: string;
+  body?: string;
+  runId?: string;
+  projectId?: string;
+  read: boolean;
+  createdAt: number;
+}
+
+export interface Approval {
+  id: string;
+  runId?: string;
+  taskId?: string;
+  kind: string;
+  title: string;
+  detail?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+}
+
+export interface WorkspaceFile {
+  path: string;
+  size: number;
+  modifiedAt: number;
+  isDir: boolean;
+}
 export type TaskStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped' | 'cancelled';
-export type RunStatus = 'queued' | 'planning' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type RunStatus = 'queued' | 'planning' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'blocked';
 
 export interface Provider {
   id: string;
@@ -16,6 +76,11 @@ export interface Provider {
   status?: { ok: boolean; message: string; latencyMs?: number; at?: number };
   hasKey?: boolean;
   keyPreview?: string;
+  expiresAt?: number;
+  headerNames?: string[];
+  oauthConfigured?: boolean;
+  expired?: boolean;
+  meta?: Record<string, unknown>;
 }
 
 export interface ProviderPreset {
@@ -135,9 +200,12 @@ export interface Run {
     saveMemory?: boolean;
     maxParallel?: number;
     fileIds?: string[];
+    jury?: boolean;
     targets?: Array<{ providerId: string; model: string }>;
     mergeWith?: { providerId: string; model: string };
   };
+  checkpoint?: { phase: string; completedKeys: string[]; failedKeys: string[]; at: number };
+  pausedAt?: number;
   result?: string;
   error?: string;
   usage?: Usage;
@@ -178,4 +246,11 @@ export interface RoleMeta {
   color: string;
   defaultPrompt: string;
   defaultTools: string[];
+}
+
+export interface SessionUser {
+  id: string;
+  email: string;
+  name?: string;
+  role: 'admin' | 'member';
 }

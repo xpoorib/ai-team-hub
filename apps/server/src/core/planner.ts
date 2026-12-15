@@ -1,19 +1,19 @@
 import { z } from 'zod';
 import type { PlanSpec } from './types';
 import type { Agent, AgentRole } from '../db/store';
-import { ROLE_ORDER } from './roles';
+import { ALL_ROLES, ROLE_ORDER, roleLabel } from './roles';
 
 const planTaskSchema = z.object({
   key: z.string().min(1).max(16),
   title: z.string().min(1).max(140),
   description: z.string().max(2000).default(''),
-  role: z.enum(['planner', 'researcher', 'fact_checker', 'coder', 'reviewer', 'designer', 'writer']),
+  role: z.enum(ALL_ROLES as [AgentRole, ...AgentRole[]]),
   dependsOn: z.array(z.string().max(16)).max(12).default([]),
   tools: z.array(z.string().max(32)).max(8).optional()
 });
 
 const planSchema = z.object({
-  tasks: z.array(planTaskSchema).min(1).max(12),
+  tasks: z.array(planTaskSchema).min(1).max(20),
   strategy: z.string().max(500).optional()
 });
 
@@ -21,16 +21,18 @@ export function buildPlannerMessages(objective: string, agents: Agent[], memoryC
   const roster = agents
     .map((a) => `- ${a.name} — role: ${a.role}${a.tools?.length ? `, tools: ${a.tools.join('/')}` : ''}`)
     .join('\n');
-  const roles = agents.map((a) => a.role).join(', ');
+  const teamRoles = agents.map((a) => a.role).join(', ');
   const system = [
-    'You are the Planner of a collaborative AI team.',
-    'Decompose the user objective into 3-6 focused subtasks and assign each to the best-suited teammate.',
+    'You are the Chief Orchestrator (Planner) of an autonomous AI workforce.',
+    'Decompose the user objective into 4-10 focused subtasks and assign each to the best-suited specialist role.',
     'Respond with ONLY a JSON object, no markdown fences, matching exactly:',
-    '{"strategy": "one sentence", "tasks": [{"key": "t1", "title": "short imperative title", "description": "what to do and what good looks like", "role": "<one of the listed roles>", "dependsOn": ["keys of tasks that must finish first"], "tools": ["optional tool names"]}]}',
+    '{"strategy": "one sentence", "tasks": [{"key": "t1", "title": "short imperative title", "description": "what to do and what good looks like", "role": "<one of the allowed roles>", "dependsOn": ["keys of tasks that must finish first"], "tools": ["optional tool names"]}]}',
     'Rules:',
-    '- Use only these roles: ' + roles + '.',
+    '- Prefer roles already on the team: ' + teamRoles + '.',
+    '- You may also assign ANY specialist role from the workforce: chief_orchestrator, project_manager, researcher, fact_checker, software_architect, frontend_developer, backend_developer, android_developer, uiux_designer, database_engineer, qa_engineer, security_auditor, code_reviewer, technical_writer, data_analyst, creative_agent, deployment_engineer — missing specialists will be spawned automatically.',
     '- task keys are t1, t2, … dependsOn entries must reference existing keys, no cycles.',
-    '- Research/verification tasks come first; a synthesis task (writer) last, depending on the others.',
+    '- Research/verification tasks come first; a synthesis task (technical_writer or writer) last, depending on the others.',
+    '- For software projects include architecture, implementation, QA and review; for security-sensitive work include security_auditor.',
     '- Prefer parallelizable independent tasks over a strict chain.'
   ].join('\n');
   const user = [
@@ -41,7 +43,7 @@ export function buildPlannerMessages(objective: string, agents: Agent[], memoryC
     '## Your team',
     roster,
     '',
-    `TEAM_ROLES: ${roles}`,
+    `TEAM_ROLES: ${teamRoles}`,
     '',
     'Produce the JSON plan now.'
   ].join('\n');
@@ -119,9 +121,11 @@ function hasCycle(tasks: Array<{ key: string; dependsOn: string[] }>): boolean {
  * Deterministic fallback plan when the planner output is unusable:
  * one task per available role in a sensible fixed order.
  */
+const ORCHESTRATION_ROLES = new Set(['planner', 'chief_orchestrator', 'project_manager']);
+
 export function heuristicPlan(agents: Agent[]): PlanSpec {
   const roles = agents.map((a) => a.role);
-  const order = ROLE_ORDER.filter((r) => r !== 'planner' && roles.includes(r));
+  const order = ROLE_ORDER.filter((r) => !ORCHESTRATION_ROLES.has(r) && roles.includes(r));
   const tasks = order.map((role, i) => ({
     key: `t${i + 1}`,
     title: defaultTitleFor(role),
@@ -139,6 +143,32 @@ function defaultTitleFor(role: AgentRole): string {
       return 'Research the objective';
     case 'fact_checker':
       return 'Verify the research findings';
+    case 'software_architect':
+      return 'Design the system architecture';
+    case 'frontend_developer':
+      return 'Implement the frontend';
+    case 'backend_developer':
+      return 'Implement the backend';
+    case 'android_developer':
+      return 'Implement the Android app';
+    case 'database_engineer':
+      return 'Design the database schema';
+    case 'uiux_designer':
+      return 'Define the UX/UI direction';
+    case 'qa_engineer':
+      return 'Test the deliverable';
+    case 'security_auditor':
+      return 'Audit for security issues';
+    case 'code_reviewer':
+      return 'Review the implementation';
+    case 'technical_writer':
+      return 'Write the documentation';
+    case 'data_analyst':
+      return 'Analyze the data';
+    case 'creative_agent':
+      return 'Generate creative options';
+    case 'deployment_engineer':
+      return 'Prepare the deployment';
     case 'coder':
       return 'Implement the solution';
     case 'designer':

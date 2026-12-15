@@ -32,6 +32,8 @@ export class MockAdapter extends BaseAdapter {
   private compose(req: CompletionRequest): string {
     const all = req.messages.map((m) => m.content).join('\n');
     const user = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    if (/AI Jury Judge task/.test(all)) return this.juryJudge(all);
+    if (/independent jury|Solution under review/.test(all)) return this.juryReview(all);
     const role = detectRole(all);
     if (role === 'planner') return this.plan(user, all);
     if (role === 'researcher') return this.research(user, all);
@@ -41,6 +43,45 @@ export class MockAdapter extends BaseAdapter {
     if (role === 'reviewer') return this.review(all);
     if (/Answer the prompt directly/i.test(all) || /Candidate \d/.test(all)) return this.direct(user, all);
     return this.write(all);
+  }
+
+  /** Jury reviewer output: deterministic JSON the parser can read. */
+  private juryReview(all: string): string {
+    // Deterministic critical trigger: the solution under review contains an
+    // obviously unsafe construct (tests rely on this being stable).
+    const solutionSection = all.split('## Solution under review')[1] ?? all;
+    const hasCritical = /eval\(|innerHTML\s*=|TODO:\s*SECURITY|INSECURE_DEMO/i.test(solutionSection);
+    const reviewer = all.match(/You are the ([A-Za-z ]+) on an independent jury/)?.[1] ?? 'Reviewer';
+    const base = hasCritical ? 38 : 72 + (reviewer.length % 15);
+    const issues = hasCritical
+      ? [{ severity: 'critical', title: 'Unsafe construct in solution (eval/innerHTML)', detail: 'Mock jury flagged a critical issue that must be fixed before delivery.' }]
+      : [
+          { severity: 'minor', title: 'Edge cases around empty inputs not documented' },
+          { severity: 'major', title: 'Success criteria could be more measurable' }
+        ];
+    return [
+      JSON.stringify({ score: base, summary: `${reviewer} assessment: solution is substantially complete with room to tighten acceptance criteria.`, issues }),
+      '',
+      hasCritical ? 'VERDICT: revise' : 'VERDICT: approve',
+      '',
+      '_Simulated jury review from the built-in Mock provider._'
+    ].join('\n');
+  }
+
+  /** Jury judge output: readiness decision JSON. */
+  private juryJudge(all: string): string {
+    const criticals = (all.match(/\[critical\]/gi) ?? []).length;
+    const ready = criticals === 0;
+    const scores = [...all.matchAll(/score (\d+)\/100/gi)].map((m) => Number(m[1]));
+    const avg = scores.length ? Math.round(scores.reduce((a, b) => a + b, 0) / scores.length) : 75;
+    return JSON.stringify({
+      ready,
+      score: avg,
+      summary: ready
+        ? 'All six independent reviewers found no critical blockers; remaining items are polish-level and can be tracked post-delivery.'
+        : `${criticals} critical issue(s) raised by independent reviewers — delivery is blocked until they are resolved.`,
+      mustFix: ready ? [] : ['Resolve every critical issue listed by the reviewers before delivery.']
+    });
   }
 
   /** Direct answer mode (compare runs): answer the prompt as a single assistant. */
@@ -99,35 +140,58 @@ export class MockAdapter extends BaseAdapter {
       keys.push(k);
       tasks.push({ key: k, title, description, role, dependsOn });
     };
-    const researchKey = roles.includes('researcher') ? 't1' : undefined;
+    const has = (r: string) => roles.includes(r);
+    const nonOrchestrator = roles.filter((r) => !['planner', 'chief_orchestrator', 'project_manager'].includes(r));
 
+    // Phase 1: research / analysis
+    const researchKey = keys.length === 0 && (has('researcher') || has('data_analyst')) ? 't1' : undefined;
     if (researchKey) {
+      const r = has('researcher') ? 'researcher' : 'data_analyst';
       addTask(
-        'researcher',
+        r,
         `Research: ${this.titleCase(objective).slice(0, 60)}`,
         `Gather current facts, data points, prior art and open questions for: "${objective}". Provide a structured brief with sources.`,
         []
       );
     }
-    if (roles.includes('fact_checker') && researchKey) {
+    if (has('fact_checker') && researchKey) {
       addTask('fact_checker', 'Verify key claims', 'Fact-check the research brief: confirm figures, dates and claims; flag anything uncertain.', [researchKey]);
     }
-    for (const r of ['coder', 'designer'] as const) {
-      if (!roles.includes(r)) continue;
+
+    // Phase 2: build/design roles in roster order
+    const buildRoles = nonOrchestrator.filter((r) =>
+      ['software_architect', 'frontend_developer', 'backend_developer', 'android_developer', 'database_engineer', 'uiux_designer', 'creative_agent', 'coder', 'designer'].includes(r)
+    );
+    for (const r of buildRoles) {
       addTask(
         r,
-        r === 'coder' ? 'Implement the solution' : 'Define design direction',
-        r === 'coder'
-          ? `Produce clean, working code for: "${objective}". Include complete files and usage notes.`
-          : `Define the visual/UX direction for: "${objective}". Layout, palette, typography, components.`,
+        `Workstream: ${r.replace(/_/g, ' ')}`,
+        `Produce the ${r.replace(/_/g, ' ')} workstream for: "${objective}". Deliver concrete, complete outputs.`,
         researchKey ? [researchKey] : []
       );
     }
-    if (roles.includes('reviewer')) {
-      addTask('reviewer', 'Review all outputs', 'Critically review every upstream output for correctness, completeness and risks. Give a clear verdict.', [...keys]);
+
+    // Phase 3: quality roles
+    const qualityRoles = nonOrchestrator.filter((r) => ['qa_engineer', 'security_auditor', 'deployment_engineer'].includes(r));
+    for (const r of qualityRoles) {
+      addTask(
+        r,
+        `Workstream: ${r.replace(/_/g, ' ')}`,
+        `Handle ${r.replace(/_/g, ' ')} for: "${objective}". Flag blockers explicitly.`,
+        keys.length ? [...keys] : []
+      );
     }
-    if (roles.includes('writer')) {
-      addTask('writer', 'Synthesize final deliverable', 'Merge all reviewed outputs into one polished final deliverable with clear structure.', [...keys]);
+    if (has('reviewer') || has('code_reviewer')) {
+      const r = has('reviewer') ? 'reviewer' : 'code_reviewer';
+      addTask(r, 'Review all outputs', 'Critically review every upstream output for correctness, completeness and risks. Give a clear verdict.', [...keys]);
+    }
+    if (has('writer') || has('technical_writer')) {
+      const r = has('writer') ? 'writer' : 'technical_writer';
+      addTask(r, 'Synthesize final deliverable', 'Merge all reviewed outputs into one polished final deliverable with clear structure.', [...keys]);
+    }
+    if (!tasks.length) {
+      // roster was only orchestrators — fall back to a single writer task
+      addTask('writer', 'Synthesize final deliverable', `Handle: "${objective}"`, []);
     }
     return JSON.stringify({ strategy: 'Decomposed the objective across the available team roles.', tasks });
   }
@@ -309,14 +373,15 @@ function estTokens(text: string): number {
 }
 
 function detectRole(all: string): string {
-  const m = all.match(/## Your role: (\w+)/);
+  const m = all.match(/## Your role: ([a-z_]+)/);
   if (m) return m[1];
-  if (/You are the Planner/i.test(all)) return 'planner';
+  if (/Chief Orchestrator|You are the Planner|Decompose the user objective/i.test(all)) return 'planner';
   if (/You are the Researcher/i.test(all)) return 'researcher';
   if (/You are the Fact-Checker/i.test(all)) return 'fact_checker';
-  if (/You are the Coder/i.test(all)) return 'coder';
-  if (/You are the Designer/i.test(all)) return 'designer';
-  if (/You are the Reviewer/i.test(all)) return 'reviewer';
+  if (/You are the Coder|Backend Developer|Frontend Developer|Android Developer/i.test(all)) return 'coder';
+  if (/You are the Designer|UI\/UX Designer/i.test(all)) return 'designer';
+  if (/Security Auditor|QA Engineer|Code Reviewer|You are the Reviewer/i.test(all)) return 'reviewer';
+  if (/Technical Writer|Data Analyst|Creative Agent|Deployment Engineer|Software Architect|Database Engineer|Project Manager/i.test(all)) return 'writer';
   if (/You are the Writer/i.test(all)) return 'writer';
   return 'writer';
 }

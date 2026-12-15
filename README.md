@@ -36,12 +36,14 @@ One prompt goes in. A Planner decomposes it into subtasks, role agents (Research
 
 ### Providers
 - **Add AI providers via API key** (AES-256-GCM encrypted at rest), **OAuth** (Google/Gemini reference flow with token exchange + refresh), or **browser-based connectors** — a `web-session` provider kind that forwards session headers to a user-hosted bridge for web-only services.
-- Built-in presets for **OpenAI, Anthropic Claude, Google Gemini, Groq, Perplexity, OpenRouter, Ollama, LM Studio**, plus any **custom OpenAI-compatible** endpoint (vLLM, LiteLLM, Azure proxies).
-- One-click **health tests**, model discovery, per-provider **priority** and price overrides.
+- Built-in presets for **OpenAI, Anthropic Claude, Google Gemini, Groq, Perplexity, OpenRouter, NVIDIA NIM, Together AI, DeepSeek, Mistral, Cerebras, Fireworks, Ollama, LM Studio**, plus any **custom OpenAI-compatible** endpoint (vLLM, LiteLLM, Azure proxies).
+- Explicit provider **categories** — `api` · `oauth` · `web-session` · `local` · `mock` — with capability detection (`GET /providers/:id/capabilities`), session **expiry**, and one-click **health tests**, model discovery, per-provider **priority** and price overrides.
+- **Web-session hardening**: session headers are AES-256-GCM sealed at rest and never returned by the API (only header *names* + expiry); decryption happens server-side inside the adapter only.
 
-### AI Teams
-- Teams of role agents: **Planner, Researcher, Fact-Checker, Coder, Reviewer, Designer, Writer**.
-- Each agent has its own provider, model, temperature, system prompt and tool allow-list.
+### AI Workforce (22 specialist roles)
+- **Chief Orchestrator, PM, Researcher, Fact-Checker, Architect, Frontend, Backend, Android Dev, UI/UX, DB, QA, Security Auditor, Code Reviewer, Tech Writer, Data Analyst, Creative, Deployment** and more — each with its own provider, model, temperature, system prompt and tool allow-list.
+- **Dynamic spawning**: if the plan needs a specialist the team lacks, the engine creates the agent on the fly (persisted, marked *spawned*) and routes its model through the selection engine.
+- **Structured agent messages**: `send_message` / `inbox` tools + a Communication tab — messages are injected into the addressee's next prompt (bounded, no free-running chats).
 - Example workflows are seeded: *Research & Report Squad*, *Debug & Improve Crew*, *Landing Page Studio*.
 
 ### Orchestration
@@ -50,6 +52,9 @@ One prompt goes in. A Planner decomposes it into subtasks, role agents (Research
 - **Retries with provider failover**: rate-limits honor `Retry-After`; 5xx/network errors fall through the provider chain — the run still completes if any provider survives.
 - **Reviewer verdicts** (`VERDICT: approve|revise`) trigger an automatic writer **revision pass**.
 - **Conflict resolution & merge**: compare runs support voting and an optional resolver model that merges candidate answers into one.
+- **Pause / resume / checkpoints**: every wave persists a checkpoint; paused or interrupted runs resume from persisted task state (auto-recovery on boot). Control them from the **Task Queue** screen.
+- **Model selection engine** (`core/router.ts`): task type → capability/cost/latency-aware model choice with fallback chains.
+- **Independent AI Jury** (opt-in per run): six reviewers (technical, security, UX, business, performance, critic) assess the deliverable **without seeing each other**; a judge synthesizes a readiness score. Critical issues **block delivery** and trigger up to two automatic revision rounds. Post-hoc evaluation available for any completed run.
 
 ### Live visual workflow
 - **React Flow DAG** showing every agent node, dependency edges, running/done/failed states, retry counts, per-task cost.
@@ -64,11 +69,15 @@ One prompt goes in. A Planner decomposes it into subtasks, role agents (Research
 - **File uploads** (20 MB, text extraction for code/markdown/CSV) attachable to runs.
 - **Reusable prompt templates** with `{{variable}}` placeholders.
 - **Export** any run to **Markdown or PDF**.
+- **Project workspaces**: every project gets a real, path-jailed workspace where agents create/edit files (`workspace_write`), run **sandboxed commands** (allowlist, no shell, node runs under `--experimental-permission`, timeouts, output caps) and export artifacts as a **ZIP**. Destructive commands hit an **approval gate** — they block until the owner approves or times out as rejected.
+- **Project Files screen**: browse, edit, create and delete workspace files, then export the whole workspace.
 
 ### Operations & privacy
 - **Cost tracking** per task/run/provider with a built-in price table for common models (override per provider) and a spend dashboard.
 - **Rate-limit handling** (Retry-After aware) and **provider failover** chains.
 - **Privacy controls**: global or per-project **PII redaction** (emails, phones, cards, API keys) before anything leaves the hub, **local-only mode** (only Ollama/LM Studio/Mock), optional **`HUB_TOKEN`** shared-secret auth for API + WebSocket.
+- **Accounts & sessions**: first registered user becomes admin (later registrations admin-only), scrypt-hashed passwords, SHA-256-hashed 30-day session tokens, **httpOnly cookie + Bearer** auth, login rate-limiting (20/min/IP), audit log of sensitive actions, and a notification center (approval requests, jury verdicts, run completion) — live-pushed over WebSocket.
+- **Mobile app**: a real Android app (Capacitor + CI-built APK) connects the same console — see [`docs/ANDROID.md`](docs/ANDROID.md).
 - **Token usage** accounting per task, run, provider, day and role.
 
 ### Plugin-friendly architecture
@@ -165,6 +174,8 @@ npm run dev
 
 Open **http://localhost:3000** — the gateway serves both the API and the web UI.
 
+> **First run:** the app starts in open mode. Register the first account — it becomes the **admin**; afterwards all API routes require login (httpOnly session cookie or `Authorization: Bearer` token).
+
 - The **Mock AI provider** is enabled by default: create a team run from the UI and watch the full workflow live, no keys needed.
 - To use real models, go to **Providers**, pick a preset (OpenAI / Claude / Gemini / Groq / Perplexity / OpenRouter / Ollama…) and paste an API key. Keys are encrypted at rest; set `APP_SECRET` in production.
 - Enable **web search** in *Settings* (DuckDuckGo works with no key; Tavily/Brave optional).
@@ -176,11 +187,11 @@ Copy `.env.example` to `.env` for production-grade settings (APP_SECRET, HUB_TOK
 ### Tests
 
 ```bash
-npm test        # vitest: 50 unit + integration tests
+npm test        # vitest: 125 server tests + 13 mobile tests
 npm run typecheck
 ```
 
-Covered: plan parsing/validation (cycles, dangling deps, fences), heuristic fallback, wave scheduling, pricing table & overrides, secret encryption round-trip + tamper detection, PII redaction, mock provider behaviors (plan JSON, tool loop, verdicts), OpenAI/Anthropic/Gemini SSE parsing against a local fake server, 401/429/5xx → typed ProviderErrors, full REST API (providers never leak keys), team run end-to-end, memory persistence, MD/PDF export, cancel, compare + voting, **provider failover to mock**, WebSocket live events and HUB_TOKEN auth on both HTTP and WS.
+Covered: plan parsing/validation (cycles, dangling deps, fences), heuristic fallback, wave scheduling, pricing table & overrides, secret encryption round-trip + tamper detection, PII redaction, mock provider behaviors (plan JSON, tool loop, verdicts), OpenAI/Anthropic/Gemini SSE parsing against a local fake server, 401/429/5xx → typed ProviderErrors, full REST API (providers never leak keys), team run end-to-end, memory persistence, MD/PDF export, cancel, compare + voting, **provider failover to mock**, WebSocket live events and HUB_TOKEN auth on both HTTP and WS — plus **22-role registry + model router**, **workspace jail/exec/ZIP**, **dynamic spawn + messages + pause/resume + jury e2e (incl. INSECURE_DEMO blocking)**, **auth (7 tests)**, **security suite (28: crypto, redaction, hashed credentials, cookie flags, frontend static scan)** and **mobile connect logic (13)**.
 
 ---
 
@@ -241,6 +252,19 @@ Run them from **New team run** by picking the team and the matching template.
 ---
 
 ## Roadmap
+
+### Shipped (7-phase transformation)
+
+- [x] **22-role AI workforce** with dynamic agent spawning & structured messages
+- [x] **Checkpoints, pause/resume** and restart recovery
+- [x] **Model selection engine** (task-type → capability routing)
+- [x] **All universal providers** + capability registry + web-session hardening
+- [x] **Project workspaces** — sandboxed execution, approvals, artifacts, ZIP export
+- [x] **Independent AI Jury** — 6 reviewers + judge, critical issues block delivery
+- [x] **Android app** — Capacitor shell + GitHub Actions APK ([`docs/ANDROID.md`](docs/ANDROID.md))
+- [x] **Accounts, sessions, audit log, notifications, rate limits, security test suite**
+
+### Next
 
 - [ ] **Anthropic-style native tool-use APIs** (function calling instead of the JSON text protocol)
 - [ ] **Vector memory** (pgvector / sqlite-vec embeddings alongside keyword search)

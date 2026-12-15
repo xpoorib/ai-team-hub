@@ -29,6 +29,10 @@ export interface HubConfig {
   braveKey?: string;
   requestTimeoutMs: number;
   maxAttemptsPerTask: number;
+  /** Set Secure on session cookies (enable behind HTTPS). */
+  isSecureCookies: boolean;
+  /** Allow new registrations after the first (admin) user. */
+  allowRegistration: boolean;
 }
 
 function loadConfig(): HubConfig {
@@ -55,7 +59,9 @@ function loadConfig(): HubConfig {
     tavilyKey: process.env.TAVILY_API_KEY,
     braveKey: process.env.BRAVE_API_KEY,
     requestTimeoutMs: int(process.env.REQUEST_TIMEOUT_MS, 120_000),
-    maxAttemptsPerTask: int(process.env.MAX_ATTEMPTS_PER_TASK, 3)
+    maxAttemptsPerTask: int(process.env.MAX_ATTEMPTS_PER_TASK, 3),
+    isSecureCookies: bool(process.env.SECURE_COOKIES),
+    allowRegistration: process.env.ALLOW_REGISTRATION === undefined || bool(process.env.ALLOW_REGISTRATION, true)
   };
 }
 
