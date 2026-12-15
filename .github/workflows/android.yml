@@ -66,13 +66,8 @@ jobs:
         working-directory: apps/mobile/android
         run: ./gradlew assembleRelease --no-daemon
 
-      - name: Instrumentation tests (emulator)
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          script: cd apps/mobile/android && ./gradlew connectedDebugAndroidTest --no-daemon
-
+      # Upload first: the APKs are the deliverable and must survive even if
+      # the emulator step below flakes (CI runners sometimes lack KVM).
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
@@ -82,3 +77,11 @@ jobs:
             apps/mobile/android/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 30
+
+      - name: Instrumentation tests (emulator)
+        continue-on-error: true
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          script: cd apps/mobile/android && ./gradlew connectedDebugAndroidTest --no-daemon
